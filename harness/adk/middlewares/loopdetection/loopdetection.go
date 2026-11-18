@@ -104,6 +104,14 @@ type TypedConfig[M adk.MessageType] struct {
 	// MaxTrackedScopes caps how many run scopes keep state at once (LRU
 	// eviction). Defaults to DefaultMaxTracked.
 	MaxTrackedScopes int
+	// OnLoopCapped, when set, fires exactly once from AfterAgent after a run
+	// whose hard stop triggered. This is the notification channel for hosts
+	// outside the framework (e.g. odyBox): the run-scope context stamped by
+	// BeforeAgent never escapes the agent run, so external callers cannot
+	// use ConsumeStopReason — they observe the cap through this callback.
+	// The callback receives the run-scope context and runs outside the
+	// middleware lock; it must be non-blocking and goroutine-safe.
+	OnLoopCapped func(ctx context.Context)
 }
 
 // Config is the default configuration type using *schema.Message.
@@ -143,8 +151,8 @@ func NewTyped[M adk.MessageType](_ context.Context, cfg *TypedConfig[M]) (adk.Ty
 }
 
 // New creates the middleware for standard message agents.
-func New(_ context.Context, cfg *Config) (adk.ChatModelAgentMiddleware, error) {
-	return NewTyped[*schema.Message](context.Background(), cfg)
+func New(ctx context.Context, cfg *Config) (adk.ChatModelAgentMiddleware, error) {
+	return NewTyped[*schema.Message](ctx, cfg)
 }
 
 func (m *TypedMiddleware[M]) normalize() {
@@ -191,14 +199,22 @@ func (m *TypedMiddleware[M]) BeforeAgent(ctx context.Context, runCtx *adk.ChatMo
 func (m *TypedMiddleware[M]) AfterAgent(ctx context.Context, _ *adk.TypedChatModelAgentState[M]) (context.Context, error) {
 	id, _ := ctx.Value(scopeCtxKey{}).(string)
 	m.mu.Lock()
-	defer m.mu.Unlock()
+	capped := false
 	if s, ok := m.scopes[id]; ok {
 		if s.capped {
+			capped = true
 			*s = scopeState{capped: true}
 		} else {
 			delete(m.scopes, id)
 			m.removeKey(id)
 		}
+	}
+	cb := m.cfg.OnLoopCapped
+	m.mu.Unlock()
+	// Fire outside the lock: the callback may log, emit frames, or touch
+	// other subsystems — none of that may hold the middleware mutex.
+	if capped && cb != nil {
+		cb(ctx)
 	}
 	return ctx, nil
 }

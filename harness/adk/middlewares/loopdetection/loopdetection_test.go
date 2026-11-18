@@ -20,12 +20,13 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/odysseythink/pantheon/harness/adk"
-	"github.com/odysseythink/pantheon/harness/compose"
 	"github.com/odysseythink/pantheon/harness/components/model"
 	"github.com/odysseythink/pantheon/harness/components/tool"
+	"github.com/odysseythink/pantheon/harness/compose"
 	"github.com/odysseythink/pantheon/harness/schema"
 )
 
@@ -358,4 +359,127 @@ func drainEvents(iterator *adk.AsyncIterator[*adk.AgentEvent]) *adk.AgentEvent {
 		last = ev
 	}
 	return last
+}
+
+// ---- ⑤ OnLoopCapped callback + AfterAgent cleanup ----
+
+// TestOnLoopCappedCallbackFires: the configured callback must fire exactly
+// once, from AfterAgent, when the run was hard-stopped — this is the channel
+// hosts (odyBox) use, because the run-scope ctx never escapes the framework.
+func TestOnLoopCappedCallbackFires(t *testing.T) {
+	var fired int
+	var gotScope bool
+	m := newMW(t, &Config{
+		WarnThreshold: 2,
+		HardLimit:     3,
+		OnLoopCapped: func(ctx context.Context) {
+			fired++
+			// The callback receives the run-scope ctx: the scope ID stamped
+			// by BeforeAgent must be visible inside it.
+			_, gotScope = ctx.Value(scopeCtxKey{}).(string)
+		},
+	})
+	ctx := scopeCtx(t, m)
+
+	for i := 0; i < 3; i++ {
+		var err error
+		ctx, _, err = m.AfterModelRewriteState(ctx, hookState(), &adk.ModelContext{})
+		if err != nil {
+			t.Fatalf("AfterModelRewriteState #%d error: %v", i, err)
+		}
+	}
+	if fired != 0 {
+		t.Fatalf("callback fired %d times before AfterAgent, want 0", fired)
+	}
+	if _, err := m.AfterAgent(ctx, &adk.ChatModelAgentState{}); err != nil {
+		t.Fatalf("AfterAgent error: %v", err)
+	}
+	if fired != 1 {
+		t.Fatalf("callback fired %d times, want exactly 1", fired)
+	}
+	if !gotScope {
+		t.Fatal("callback ctx missing run scope ID")
+	}
+}
+
+// TestOnLoopCappedNotFiredOnCleanRun: a run that never hits the hard limit
+// must not fire the callback.
+func TestOnLoopCappedNotFiredOnCleanRun(t *testing.T) {
+	var fired int
+	m := newMW(t, &Config{OnLoopCapped: func(context.Context) { fired++ }})
+	ctx := scopeCtx(t, m)
+	if _, _, err := m.AfterModelRewriteState(ctx, hookState(), &adk.ModelContext{}); err != nil {
+		t.Fatalf("AfterModelRewriteState error: %v", err)
+	}
+	if _, err := m.AfterAgent(ctx, &adk.ChatModelAgentState{}); err != nil {
+		t.Fatalf("AfterAgent error: %v", err)
+	}
+	if fired != 0 {
+		t.Fatalf("callback fired %d times on clean run, want 0", fired)
+	}
+}
+
+// TestAfterAgentDropsCleanScopeKeepsCapped: AfterAgent must drop transient
+// state of a clean run (no leak), but keep a capped scope alive so
+// ConsumeStopReason can still pop it afterwards.
+func TestAfterAgentDropsCleanScopeKeepsCapped(t *testing.T) {
+	m := newMW(t, &Config{WarnThreshold: 2, HardLimit: 3})
+
+	cleanCtx := scopeCtx(t, m)
+	if _, _, err := m.AfterModelRewriteState(cleanCtx, hookState(), &adk.ModelContext{}); err != nil {
+		t.Fatalf("clean run AfterModelRewriteState error: %v", err)
+	}
+	if _, err := m.AfterAgent(cleanCtx, &adk.ChatModelAgentState{}); err != nil {
+		t.Fatalf("clean run AfterAgent error: %v", err)
+	}
+	m.mu.Lock()
+	cleanLeft := len(m.scopes)
+	m.mu.Unlock()
+	if cleanLeft != 0 {
+		t.Fatalf("clean run left %d scopes behind, want 0", cleanLeft)
+	}
+
+	cappedCtx := scopeCtx(t, m)
+	for i := 0; i < 3; i++ {
+		var err error
+		cappedCtx, _, err = m.AfterModelRewriteState(cappedCtx, hookState(), &adk.ModelContext{})
+		if err != nil {
+			t.Fatalf("capped run AfterModelRewriteState #%d error: %v", i, err)
+		}
+	}
+	if _, err := m.AfterAgent(cappedCtx, &adk.ChatModelAgentState{}); err != nil {
+		t.Fatalf("capped run AfterAgent error: %v", err)
+	}
+	if got := m.ConsumeStopReason(cappedCtx); got != "loop_capped" {
+		t.Fatalf("ConsumeStopReason after AfterAgent = %q, want loop_capped", got)
+	}
+}
+
+// TestConcurrentScopesNoRace: many goroutines driving distinct run scopes
+// through the shared middleware instance. Run with -race.
+func TestConcurrentScopesNoRace(t *testing.T) {
+	m := newMW(t, &Config{WarnThreshold: 2, HardLimit: 4})
+	var wg sync.WaitGroup
+	for g := 0; g < 16; g++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ctx := scopeCtx(t, m)
+			for i := 0; i < 6; i++ {
+				if _, _, err := m.AfterModelRewriteState(ctx, hookState(), &adk.ModelContext{}); err != nil {
+					t.Errorf("AfterModelRewriteState error: %v", err)
+					return
+				}
+				if _, _, err := m.BeforeModelRewriteState(ctx, hookState(), &adk.ModelContext{}); err != nil {
+					t.Errorf("BeforeModelRewriteState error: %v", err)
+					return
+				}
+			}
+			_ = m.ConsumeStopReason(ctx)
+			if _, err := m.AfterAgent(ctx, &adk.ChatModelAgentState{}); err != nil {
+				t.Errorf("AfterAgent error: %v", err)
+			}
+		}()
+	}
+	wg.Wait()
 }
