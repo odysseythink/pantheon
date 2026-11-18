@@ -140,7 +140,16 @@ func TestWriteTodos(t *testing.T) {
 	m, err := buildTypedBuiltinAgentMiddlewares(context.Background(), &Config{WithoutWriteTodos: false})
 	assert.NoError(t, err)
 
-	wt := m[0].(*typedAppendPromptTool[*schema.Message]).t.(tool.InvokableTool)
+	var wtMw adk.TypedChatModelAgentMiddleware[*schema.Message]
+	for _, mw := range m {
+		if _, ok := mw.(*typedAppendPromptTool[*schema.Message]); ok {
+			wtMw = mw
+			break
+		}
+	}
+	assert.NotNil(t, wtMw, "write_todos middleware not found in builtin middlewares")
+
+	wt := wtMw.(*typedAppendPromptTool[*schema.Message]).t.(tool.InvokableTool)
 
 	todos := `[{"content":"content1","activeForm":"","status":"pending"},{"content":"content2","activeForm":"","status":"pending"}]`
 	args := fmt.Sprintf(`{"todos": %s}`, todos)

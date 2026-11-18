@@ -27,6 +27,7 @@ import (
 	"github.com/odysseythink/pantheon/harness/adk/filesystem"
 	"github.com/odysseythink/pantheon/harness/adk/internal"
 	filesystem2 "github.com/odysseythink/pantheon/harness/adk/middlewares/filesystem"
+	"github.com/odysseythink/pantheon/harness/adk/middlewares/loopdetection"
 	"github.com/odysseythink/pantheon/harness/components/model"
 	"github.com/odysseythink/pantheon/harness/components/tool/utils"
 	"github.com/odysseythink/pantheon/harness/schema"
@@ -80,6 +81,14 @@ type TypedConfig[M adk.MessageType] struct {
 	WithoutWriteTodos bool
 	// WithoutGeneralSubAgent disables the general-purpose subagent when set to true.
 	WithoutGeneralSubAgent bool
+
+	// WithoutLoopDetection disables the built-in loop detection middleware
+	// (repetitive tool call guard: warn at 3 identical call sets, force-stop
+	// at 5) when set to true. Optional.
+	WithoutLoopDetection bool
+	// LoopDetection configures the built-in loop detection middleware.
+	// Nil uses the defaults (warn=3, hard=5, window=20). Optional.
+	LoopDetection *loopdetection.TypedConfig[M]
 	// TaskToolDescriptionGenerator allows customizing the description for the task tool.
 	// If provided, this function generates the tool description based on available subagents.
 	TaskToolDescriptionGenerator func(ctx context.Context, availableAgents []adk.TypedAgent[M]) (string, error)
@@ -208,6 +217,13 @@ func typedGenModelInput[M adk.MessageType](_ context.Context, instruction string
 
 func buildTypedBuiltinAgentMiddlewares[M adk.MessageType](ctx context.Context, cfg *TypedConfig[M]) ([]adk.TypedChatModelAgentMiddleware[M], error) {
 	var ms []adk.TypedChatModelAgentMiddleware[M]
+	if !cfg.WithoutLoopDetection {
+		ld, err := loopdetection.NewTyped[M](ctx, cfg.LoopDetection)
+		if err != nil {
+			return nil, fmt.Errorf("failed to new loop detection middleware: %w", err)
+		}
+		ms = append(ms, ld)
+	}
 	if !cfg.WithoutWriteTodos {
 		t, err := typedNewWriteTodos[M]()
 		if err != nil {

@@ -1,0 +1,541 @@
+/*
+ * Copyright 2026 CloudWeGo Authors
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+// Package loopdetection detects and breaks repetitive tool call loops.
+//
+// P0 safety: prevents the agent from calling the same tool with the same
+// arguments indefinitely until MaxIterations kills the run and burns tokens.
+//
+// Detection strategy (ported from DeerFlow 2.2.0 loop_detection_middleware.py,
+// four core invariants preserved):
+//
+//  1. After each model response, hash the tool calls (name + normalized args)
+//     and track recent hashes in a sliding window per run scope.
+//  2. Same hash >= WarnThreshold: queue a "you are repeating yourself — wrap
+//     up" warning. The warning is INJECTED AT THE NEXT MODEL CALL
+//     (BeforeModelRewriteState) appended after every existing message — never
+//     between an assistant tool_calls message and its ToolMessage responses
+//     (OpenAI/Moonshot require tool_calls to be followed immediately by tool
+//     messages; Anthropic disallows mid-stream system messages).
+//  3. Same hash >= HardLimit: strip all tool_calls from the response and append
+//     a forced-stop notice to its content. The agent loop then terminates
+//     naturally with a final text answer (no raise); the caller can read
+//     ConsumeStopReason to distinguish a loop-capped completion ("loop_capped")
+//     from a clean one.
+//  4. Detection state is scoped per agent run: BeforeAgent stamps a fresh
+//     scope ID into the context, so the host run and each subagent run keep
+//     independent budgets, and queued warnings never leak across runs.
+//
+// Deliberate scope cut vs DeerFlow (probe phase): the per-tool-type frequency
+// layer (warn 30 / hard 50 identical tool *names* with varying arguments) and
+// the read_file range / UI-narration arg special cases are not ported. The
+// hash layer catches the same-call-set loop this middleware exists for; add
+// the frequency layer as a second detection layer if real sessions show
+// jittered-argument loops slipping through.
+package loopdetection
+
+import (
+	"context"
+	"crypto/md5"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"sort"
+	"strings"
+	"sync"
+
+	"github.com/odysseythink/pantheon/harness/adk"
+	"github.com/odysseythink/pantheon/harness/schema"
+)
+
+// Defaults — mirrors the DeerFlow middleware.
+const (
+	DefaultWarnThreshold = 3  // inject warning after 3 identical call sets
+	DefaultHardLimit     = 5  // force-stop after 5 identical call sets
+	DefaultWindowSize    = 20 // track last N tool call sets
+	DefaultMaxTracked    = 100
+)
+
+const (
+	warningMessage = "[LOOP DETECTED] You are repeating the same tool calls. " +
+		"Stop repeating them and wrap up now: finish the task with what you " +
+		"have collected so far and produce your final answer. If your task " +
+		"requires saving results to a file, do that first with a different " +
+		"tool or different arguments, then answer."
+	forcedStopMessage = "[FORCED STOP] Repeated tool calls exceeded the safety " +
+		"limit. Produce your final answer with the results collected so far."
+
+	// maxPendingWarningsPerRun caps the transient warning queue per run scope
+	// (DeerFlow parity: _MAX_PENDING_WARNINGS_PER_RUN).
+	maxPendingWarningsPerRun = 4
+
+	stopReasonLoopCapped = "loop_capped"
+)
+
+// TypedConfig configures the middleware, generic over message type M.
+// Zero-value fields fall back to the defaults above.
+type TypedConfig[M adk.MessageType] struct {
+	// WarnThreshold is the number of identical tool call sets within the
+	// sliding window before a wrap-up warning is queued for the next model
+	// call. Defaults to DefaultWarnThreshold.
+	WarnThreshold int
+	// HardLimit is the number of identical tool call sets within the sliding
+	// window before the response's tool_calls are stripped to force a final
+	// text answer. Forced to be strictly greater than WarnThreshold.
+	// Defaults to DefaultHardLimit.
+	HardLimit int
+	// WindowSize is the size of the sliding window tracking recent call-set
+	// hashes. Defaults to DefaultWindowSize.
+	WindowSize int
+	// MaxTrackedScopes caps how many run scopes keep state at once (LRU
+	// eviction). Defaults to DefaultMaxTracked.
+	MaxTrackedScopes int
+}
+
+// Config is the default configuration type using *schema.Message.
+type Config = TypedConfig[*schema.Message]
+
+// scopeState is the per-run detection state (DeerFlow's
+// _history/_warned/_pending_warnings/_stop_reason for one (thread, run)).
+type scopeState struct {
+	hashes  []string            // sliding window of call-set hashes (newest last)
+	warned  map[string]struct{} // hashes already warned; pruned when out of window
+	pending []string            // warnings to inject at the next model call
+	capped  bool                // set when the hard stop fired this run
+}
+
+// TypedMiddleware detects and breaks repetitive tool call loops, generic over
+// message type M. One instance may serve concurrent runs (host + subagents
+// share the handler list); per-run state is keyed by the scope ID stamped in
+// BeforeAgent.
+type TypedMiddleware[M adk.MessageType] struct {
+	*adk.TypedBaseChatModelAgentMiddleware[M]
+	cfg TypedConfig[M]
+
+	mu      sync.Mutex
+	scopes  map[string]*scopeState
+	order   []string // LRU touch order of scope IDs
+	maxKeys int
+}
+
+// NewTyped creates the middleware, generic over message type M.
+func NewTyped[M adk.MessageType](_ context.Context, cfg *TypedConfig[M]) (adk.TypedChatModelAgentMiddleware[M], error) {
+	m := &TypedMiddleware[M]{scopes: map[string]*scopeState{}}
+	if cfg != nil {
+		m.cfg = *cfg
+	}
+	m.normalize()
+	return m, nil
+}
+
+// New creates the middleware for standard message agents.
+func New(_ context.Context, cfg *Config) (adk.ChatModelAgentMiddleware, error) {
+	return NewTyped[*schema.Message](context.Background(), cfg)
+}
+
+func (m *TypedMiddleware[M]) normalize() {
+	if m.cfg.WarnThreshold <= 0 {
+		m.cfg.WarnThreshold = DefaultWarnThreshold
+	}
+	if m.cfg.HardLimit <= 0 {
+		m.cfg.HardLimit = DefaultHardLimit
+	}
+	// A sane config enforces warn < hard; warn >= hard would hard-stop before
+	// any warning was ever injected.
+	if m.cfg.HardLimit <= m.cfg.WarnThreshold {
+		m.cfg.HardLimit = m.cfg.WarnThreshold + 1
+	}
+	if m.cfg.WindowSize <= 0 {
+		m.cfg.WindowSize = DefaultWindowSize
+	}
+	if m.cfg.MaxTrackedScopes <= 0 {
+		m.cfg.MaxTrackedScopes = DefaultMaxTracked
+	}
+	m.maxKeys = m.cfg.MaxTrackedScopes
+}
+
+// scopeCtxKey stamps the per-run scope ID into the context.
+type scopeCtxKey struct{}
+
+// BeforeAgent stamps a fresh scope ID into the context. The returned context
+// propagates through the whole run (framework contract: BeforeAgent's context
+// is the run context), so Before/AfterModelRewriteState see exactly one scope
+// per agent run — host and subagent runs each get their own budget.
+func (m *TypedMiddleware[M]) BeforeAgent(ctx context.Context, runCtx *adk.ChatModelAgentContext) (context.Context, *adk.ChatModelAgentContext, error) {
+	var buf [8]byte
+	if _, err := rand.Read(buf[:]); err != nil {
+		// Random failure is not worth failing the run over; time-derived ID.
+		id := fmt.Sprintf("s%x", md5.Sum([]byte(fmt.Sprintf("%p:%d", m, ctx))))
+		return context.WithValue(ctx, scopeCtxKey{}, id), runCtx, nil
+	}
+	return context.WithValue(ctx, scopeCtxKey{}, hex.EncodeToString(buf[:])), runCtx, nil
+}
+
+// AfterAgent drops the run's transient state. Queued warnings die with the
+// run (never carried into a later run); the loop-capped flag survives until
+// ConsumeStopReason pops it, because consumers read it after Run returns.
+func (m *TypedMiddleware[M]) AfterAgent(ctx context.Context, _ *adk.TypedChatModelAgentState[M]) (context.Context, error) {
+	id, _ := ctx.Value(scopeCtxKey{}).(string)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if s, ok := m.scopes[id]; ok {
+		if s.capped {
+			*s = scopeState{capped: true}
+		} else {
+			delete(m.scopes, id)
+			m.removeKey(id)
+		}
+	}
+	return ctx, nil
+}
+
+// ConsumeStopReason returns and clears the stop reason recorded for the run
+// identified by ctx's scope ("loop_capped" when the hard stop fired), or ""
+// when the run completed cleanly.
+func (m *TypedMiddleware[M]) ConsumeStopReason(ctx context.Context) string {
+	id, _ := ctx.Value(scopeCtxKey{}).(string)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	s, ok := m.scopes[id]
+	if !ok || !s.capped {
+		return ""
+	}
+	s.capped = false
+	return stopReasonLoopCapped
+}
+
+// AfterModelRewriteState detects loops on the model response (last message).
+func (m *TypedMiddleware[M]) AfterModelRewriteState(ctx context.Context, state *adk.TypedChatModelAgentState[M], _ *adk.TypedModelContext[M]) (context.Context, *adk.TypedChatModelAgentState[M], error) {
+	var zero M
+	switch any(zero).(type) {
+	case *schema.Message:
+		st := any(state).(*adk.TypedChatModelAgentState[*schema.Message])
+		ctx2, st2, err := m.afterModelMsg(ctx, st)
+		if err != nil {
+			return ctx2, nil, err
+		}
+		return ctx2, any(st2).(*adk.TypedChatModelAgentState[M]), nil
+	case *schema.AgenticMessage:
+		st := any(state).(*adk.TypedChatModelAgentState[*schema.AgenticMessage])
+		ctx2, st2, err := m.afterModelAgentic(ctx, st)
+		if err != nil {
+			return ctx2, nil, err
+		}
+		return ctx2, any(st2).(*adk.TypedChatModelAgentState[M]), nil
+	default:
+		panic("unreachable: unknown MessageType")
+	}
+}
+
+// BeforeModelRewriteState drains queued warnings and appends them after every
+// existing message (after all ToolMessage responses — pairing intact).
+func (m *TypedMiddleware[M]) BeforeModelRewriteState(ctx context.Context, state *adk.TypedChatModelAgentState[M], _ *adk.TypedModelContext[M]) (context.Context, *adk.TypedChatModelAgentState[M], error) {
+	id, _ := ctx.Value(scopeCtxKey{}).(string)
+	m.mu.Lock()
+	s, ok := m.scopes[id]
+	var warnings []string
+	if ok && len(s.pending) > 0 {
+		warnings = s.pending
+		s.pending = nil
+	}
+	m.mu.Unlock()
+	if len(warnings) == 0 {
+		return ctx, state, nil
+	}
+
+	joined := strings.Join(dedupe(warnings), "\n\n")
+	var afterState *adk.TypedChatModelAgentState[M]
+	switch any(state).(type) {
+	case *adk.TypedChatModelAgentState[*schema.Message]:
+		st := any(state).(*adk.TypedChatModelAgentState[*schema.Message])
+		msgs := make([]*schema.Message, 0, len(st.Messages)+1)
+		msgs = append(msgs, st.Messages...)
+		msgs = append(msgs, schema.UserMessage(joined))
+		st2 := *st
+		st2.Messages = msgs
+		afterState = any(&st2).(*adk.TypedChatModelAgentState[M])
+	case *adk.TypedChatModelAgentState[*schema.AgenticMessage]:
+		st := any(state).(*adk.TypedChatModelAgentState[*schema.AgenticMessage])
+		msgs := make([]*schema.AgenticMessage, 0, len(st.Messages)+1)
+		msgs = append(msgs, st.Messages...)
+		msgs = append(msgs, schema.UserAgenticMessage(joined))
+		st2 := *st
+		st2.Messages = msgs
+		afterState = any(&st2).(*adk.TypedChatModelAgentState[M])
+	}
+	return ctx, afterState, nil
+}
+
+// ---- detection core (*schema.Message specialization) ----
+
+func (m *TypedMiddleware[M]) afterModelMsg(ctx context.Context, state *adk.TypedChatModelAgentState[*schema.Message]) (context.Context, *adk.TypedChatModelAgentState[*schema.Message], error) {
+	msgs := state.Messages
+	if len(msgs) == 0 {
+		return ctx, state, nil
+	}
+	last := msgs[len(msgs)-1]
+	if last.Role != schema.Assistant || len(last.ToolCalls) == 0 {
+		return ctx, state, nil
+	}
+
+	infos := make([]toolCallInfo, 0, len(last.ToolCalls))
+	for _, tc := range last.ToolCalls {
+		infos = append(infos, toolCallInfo{name: tc.Function.Name, args: tc.Function.Arguments})
+	}
+
+	id, _ := ctx.Value(scopeCtxKey{}).(string)
+	hash := hashToolCalls(infos)
+
+	decision := m.track(id, hash)
+	switch decision {
+	case trackNone:
+		return ctx, state, nil
+	case trackWarn:
+		return ctx, state, nil
+	default: // trackHardStop
+		after := *state
+		after.Messages = stripMsgToolCalls(msgs, forcedStopMessage)
+		return ctx, &after, nil
+	}
+}
+
+func stripMsgToolCalls(msgs []*schema.Message, notice string) []*schema.Message {
+	out := make([]*schema.Message, len(msgs))
+	copy(out, msgs)
+	last := *out[len(out)-1]
+	last.ToolCalls = nil
+	if last.Content == "" {
+		last.Content = notice
+	} else {
+		last.Content = last.Content + "\n\n" + notice
+	}
+	out[len(out)-1] = &last
+	return out
+}
+
+// ---- detection core (*schema.AgenticMessage specialization) ----
+
+func (m *TypedMiddleware[M]) afterModelAgentic(ctx context.Context, state *adk.TypedChatModelAgentState[*schema.AgenticMessage]) (context.Context, *adk.TypedChatModelAgentState[*schema.AgenticMessage], error) {
+	msgs := state.Messages
+	if len(msgs) == 0 {
+		return ctx, state, nil
+	}
+	last := msgs[len(msgs)-1]
+	if last.Role != schema.AgenticRoleTypeAssistant {
+		return ctx, state, nil
+	}
+	var infos []toolCallInfo
+	for _, block := range last.ContentBlocks {
+		if block.Type == schema.ContentBlockTypeFunctionToolCall && block.FunctionToolCall != nil {
+			infos = append(infos, toolCallInfo{name: block.FunctionToolCall.Name, args: block.FunctionToolCall.Arguments})
+		}
+	}
+	if len(infos) == 0 {
+		return ctx, state, nil
+	}
+
+	id, _ := ctx.Value(scopeCtxKey{}).(string)
+	hash := hashToolCalls(infos)
+
+	decision := m.track(id, hash)
+	switch decision {
+	case trackNone, trackWarn:
+		return ctx, state, nil
+	default: // trackHardStop
+		after := *state
+		after.Messages = stripAgenticToolCalls(msgs, forcedStopMessage)
+		return ctx, &after, nil
+	}
+}
+
+func stripAgenticToolCalls(msgs []*schema.AgenticMessage, notice string) []*schema.AgenticMessage {
+	out := make([]*schema.AgenticMessage, len(msgs))
+	copy(out, msgs)
+	lastMsg := out[len(out)-1]
+	clone := *lastMsg
+	blocks := make([]*schema.ContentBlock, 0, len(lastMsg.ContentBlocks)+1)
+	for _, block := range lastMsg.ContentBlocks {
+		if block.Type == schema.ContentBlockTypeFunctionToolCall {
+			continue
+		}
+		blocks = append(blocks, block)
+	}
+	blocks = append(blocks, schema.NewContentBlock(&schema.AssistantGenText{Text: notice}))
+	clone.ContentBlocks = blocks
+	out[len(out)-1] = &clone
+	return out
+}
+
+// ---- tracking ----
+
+type trackDecision int
+
+const (
+	trackNone trackDecision = iota
+	trackWarn
+	trackHardStop
+)
+
+type toolCallInfo struct {
+	name string
+	args string
+}
+
+// track appends hash to the scope's window and returns the decision.
+func (m *TypedMiddleware[M]) track(scopeID, hash string) trackDecision {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	s := m.getScopeLocked(scopeID)
+
+	s.hashes = append(s.hashes, hash)
+	if len(s.hashes) > m.cfg.WindowSize {
+		s.hashes = s.hashes[len(s.hashes)-m.cfg.WindowSize:]
+	}
+	// Prune warned hashes that fell out of the window so a burst that decays
+	// can warn again (DeerFlow parity: warned_hashes.intersection_update).
+	if len(s.warned) > 0 {
+		live := make(map[string]struct{}, len(s.hashes))
+		for _, h := range s.hashes {
+			live[h] = struct{}{}
+		}
+		for h := range s.warned {
+			if _, ok := live[h]; !ok {
+				delete(s.warned, h)
+			}
+		}
+	}
+
+	count := 0
+	for _, h := range s.hashes {
+		if h == hash {
+			count++
+		}
+	}
+
+	if count >= m.cfg.HardLimit {
+		s.capped = true
+		return trackHardStop
+	}
+	if count >= m.cfg.WarnThreshold {
+		if _, dup := s.warned[hash]; dup {
+			return trackWarn // already warned once for this loop; stay silent
+		}
+		s.warned[hash] = struct{}{}
+		warning := warningMessage
+		if len(s.pending) < maxPendingWarningsPerRun && !containsStr(s.pending, warning) {
+			s.pending = append(s.pending, warning)
+		}
+		return trackWarn
+	}
+	return trackNone
+}
+
+// getScopeLocked creates or touches the scope entry with LRU eviction.
+// Must hold m.mu.
+func (m *TypedMiddleware[M]) getScopeLocked(scopeID string) *scopeState {
+	if s, ok := m.scopes[scopeID]; ok {
+		m.touchKey(scopeID)
+		return s
+	}
+	s := &scopeState{warned: map[string]struct{}{}}
+	m.scopes[scopeID] = s
+	m.order = append(m.order, scopeID)
+	for len(m.order) > m.maxKeys {
+		evict := m.order[0]
+		m.order = m.order[1:]
+		delete(m.scopes, evict)
+	}
+	return s
+}
+
+func (m *TypedMiddleware[M]) touchKey(id string) {
+	for i, k := range m.order {
+		if k == id {
+			m.order = append(m.order[:i], m.order[i+1:]...)
+			m.order = append(m.order, id)
+			return
+		}
+	}
+	m.order = append(m.order, id)
+}
+
+func (m *TypedMiddleware[M]) removeKey(id string) {
+	for i, k := range m.order {
+		if k == id {
+			m.order = append(m.order[:i], m.order[i+1:]...)
+			return
+		}
+	}
+}
+
+// ---- hashing ----
+
+// hashToolCalls derives an order-independent hash of one call set:
+// name + normalized args per call, sorted, joined, truncated MD5 (DeerFlow
+// parity: multiset semantics — permutations of the same calls hash equal).
+func hashToolCalls(infos []toolCallInfo) string {
+	keys := make([]string, 0, len(infos))
+	for _, info := range infos {
+		keys = append(keys, info.name+":"+normalizeArgs(info.args))
+	}
+	sort.Strings(keys)
+	sum := md5.Sum([]byte(strings.Join(keys, "\n")))
+	return hex.EncodeToString(sum[:])[:12]
+}
+
+// normalizeArgs canonicalizes a JSON argument string (sorted keys, stable
+// formatting) so semantically equal arguments hash equal. Providers usually
+// deliver args as a JSON string; unparseable payloads fall back to the raw
+// string so detection never crashes (DeerFlow parity).
+func normalizeArgs(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "{}"
+	}
+	var parsed map[string]any
+	if err := json.Unmarshal([]byte(trimmed), &parsed); err == nil {
+		b, err := json.Marshal(parsed) // Go marshals maps with sorted keys
+		if err == nil {
+			return string(b)
+		}
+	}
+	return trimmed
+}
+
+// ---- small helpers ----
+
+func dedupe(items []string) []string {
+	seen := make(map[string]struct{}, len(items))
+	out := make([]string, 0, len(items))
+	for _, item := range items {
+		if _, ok := seen[item]; ok {
+			continue
+		}
+		seen[item] = struct{}{}
+		out = append(out, item)
+	}
+	return out
+}
+
+func containsStr(items []string, target string) bool {
+	for _, item := range items {
+		if item == target {
+			return true
+		}
+	}
+	return false
+}
