@@ -146,3 +146,16 @@ func unmarshalObjectPart(obj map[string]any, target any) error {
 	}
 	return json.Unmarshal(b, target)
 }
+
+// StreamTypedObject calls StreamObject on the model and wraps the resulting
+// stream in a StreamObjectResult[T]. Use it as the streaming counterpart of
+// GenerateTypedObject when you have a LanguageModel and ObjectRequest rather
+// than a raw ObjectStreamResponse. It returns the provider error unchanged
+// if the streaming call fails.
+func StreamTypedObject[T any](ctx context.Context, m LanguageModel, req *ObjectRequest) (*StreamObjectResult[T], error) {
+	stream, err := m.StreamObject(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	return NewStreamObjectResult[T](ctx, stream), nil
+}
