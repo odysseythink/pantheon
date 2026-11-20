@@ -202,6 +202,44 @@ func TestRunMaxSteps(t *testing.T) {
 	}
 }
 
+// TestRunMaxStepsReturnsPartialResult covers the contract that lets a caller
+// wrap up instead of resending the whole task: the transcript that actually
+// ran (including the tool results it produced) must come back with the error.
+func TestRunMaxStepsReturnsPartialResult(t *testing.T) {
+	m := &mockModel{responses: []core.Message{
+		{Role: core.MESSAGE_ROLE_ASSISTANT, Content: []core.ContentParter{
+			core.ToolCallPart{ID: "call_1", Name: "write_thing", Arguments: `{"path":"a.txt"}`},
+		}},
+		{Role: core.MESSAGE_ROLE_ASSISTANT, Content: []core.ContentParter{
+			core.ToolCallPart{ID: "call_2", Name: "write_thing", Arguments: `{"path":"b.txt"}`},
+		}},
+	}}
+
+	a := New(m, WithMaxSteps(2))
+	a.RegisterTool("write_thing", func(ctx context.Context, args string) (string, error) {
+		return "wrote " + args, nil
+	})
+	res, err := a.Run(context.Background(), &core.Request{
+		Messages: []core.Message{{Role: core.MESSAGE_ROLE_USER, Content: []core.ContentParter{core.TextPart{Text: "写两个文件"}}}},
+		Tools:    []core.ToolDefinition{{Name: "write_thing", Parameters: &core.Schema{Type: "object"}}},
+	})
+	if !errors.Is(err, ErrMaxSteps) {
+		t.Fatalf("err: got %v, want ErrMaxSteps", err)
+	}
+	if res == nil {
+		t.Fatal("result: got nil, want the partial transcript")
+	}
+	if len(res.Steps) != 2 {
+		t.Fatalf("steps: got %d, want 2", len(res.Steps))
+	}
+	if len(res.Messages) < 4 {
+		t.Fatalf("messages: got %d, want >= 4 (2 calls + 2 results)", len(res.Messages))
+	}
+	if got := res.Messages[len(res.Messages)-1].Role; got != core.MESSAGE_ROLE_TOOL {
+		t.Errorf("last role: got %q, want tool (so a wrap-up user turn keeps the pairing)", got)
+	}
+}
+
 func TestWithMaxStepsInvalid(t *testing.T) {
 	m := &mockModel{}
 	a := New(m, WithMaxSteps(0))

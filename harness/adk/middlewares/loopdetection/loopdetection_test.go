@@ -483,3 +483,82 @@ func TestConcurrentScopesNoRace(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+// ---- ignore list: bookkeeping tools never drive the cap on their own ----
+
+// namedCallMsg builds a model response whose tool call set is exactly the
+// given (name, args) pairs — the shape a real turn produces when a model
+// repeats a plan write alongside other work.
+func namedCallMsg(id string, calls ...schema.ToolCall) *schema.Message {
+	for i := range calls {
+		calls[i].ID = fmt.Sprintf("%s_%d", id, i)
+		calls[i].Type = "function"
+	}
+	return schema.AssistantMessage("", calls)
+}
+
+func todoCall(args string) schema.ToolCall {
+	return schema.ToolCall{Function: schema.FunctionCall{Name: "write_todos", Arguments: args}}
+}
+
+func echoCall(args string) schema.ToolCall {
+	return schema.ToolCall{Function: schema.FunctionCall{Name: "echo", Arguments: args}}
+}
+
+// TestIgnoredToolAloneNeverHardStops: write_todos with identical arguments is
+// pure bookkeeping (nothing executed, nothing changed). In thr_37fbd6d1 four
+// such writes in a 20-call window were enough to strip a working turn's tool
+// calls; a call set made only of ignored tools must not even be tracked.
+func TestIgnoredToolAloneNeverHardStops(t *testing.T) {
+	m := newMW(t, &Config{WarnThreshold: 2, HardLimit: 3, IgnoreTools: []string{"write_todos"}})
+	ctx := scopeCtx(t, m)
+
+	history := []*schema.Message{schema.UserMessage("go")}
+	for i := 0; i < 10; i++ {
+		state := modelResponseState(history, "c")
+		state.Messages[len(state.Messages)-1] = namedCallMsg(fmt.Sprintf("c%d", i), todoCall(`{"todos":[{"content":"x","status":"pending"}]}`))
+		var after *adk.ChatModelAgentState
+		var err error
+		ctx, after, err = m.AfterModelRewriteState(ctx, state, &adk.ModelContext{})
+		if err != nil {
+			t.Fatalf("AfterModelRewriteState #%d error: %v", i, err)
+		}
+		if len(after.Messages[len(after.Messages)-1].ToolCalls) == 0 {
+			t.Fatalf("iteration #%d: hard stop fired on a pure write_todos call set", i)
+		}
+		history = after.Messages
+	}
+	if got := m.ConsumeStopReason(ctx); got != "" {
+		t.Fatalf("ConsumeStopReason = %q, want empty (nothing tracked)", got)
+	}
+}
+
+// TestIgnoredToolStillCatchesRealRepetition: dropping the bookkeeping call
+// must not blind the detector to the real repeat in the same call set.
+func TestIgnoredToolStillCatchesRealRepetition(t *testing.T) {
+	m := newMW(t, &Config{WarnThreshold: 2, HardLimit: 3, IgnoreTools: []string{"write_todos"}})
+	ctx := scopeCtx(t, m)
+
+	history := []*schema.Message{schema.UserMessage("go")}
+	var after *adk.ChatModelAgentState
+	for i := 0; i < 3; i++ {
+		state := modelResponseState(history, "c")
+		state.Messages[len(state.Messages)-1] = namedCallMsg(fmt.Sprintf("c%d", i),
+			todoCall(fmt.Sprintf(`{"todos":[{"content":"x%d","status":"pending"}]}`, i)),
+			echoCall(`"same"`),
+		)
+		var err error
+		ctx, after, err = m.AfterModelRewriteState(ctx, state, &adk.ModelContext{})
+		if err != nil {
+			t.Fatalf("AfterModelRewriteState #%d error: %v", i, err)
+		}
+		history = after.Messages
+	}
+	last := after.Messages[len(after.Messages)-1]
+	if len(last.ToolCalls) != 0 {
+		t.Fatalf("hard stop did not fire: %d tool_calls left", len(last.ToolCalls))
+	}
+	if !strings.Contains(last.Content, stopMarker) {
+		t.Fatalf("forced-stop notice missing from content %q", last.Content)
+	}
+}

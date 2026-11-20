@@ -22,7 +22,8 @@ type OnToolInputEndFunc func(id string) error
 // ErrMaxSteps marks the "agent loop exhausted its step budget with tool calls
 // still pending" condition. Callers can errors.Is-match it to gracefully wrap
 // up (e.g. ask the model for a closing summary) instead of surfacing a raw
-// failure.
+// failure. Run returns the partial *Result together with this error, so the
+// wrap-up can start from the transcript that actually ran.
 var ErrMaxSteps = errors.New("agent reached max steps without completion")
 
 type Agent struct {
@@ -490,16 +491,21 @@ func (a *Agent) Run(ctx context.Context, req *core.Request) (*Result, error) {
 		}
 	}
 
-	if lastHadToolCalls {
-		return nil, fmt.Errorf("%w (%d)", ErrMaxSteps, a.maxSteps)
-	}
-
-	return &Result{
+	res := &Result{
 		Messages: messages,
 		Usage:    totalUsage,
 		Warnings: warnings,
 		Steps:    steps,
-	}, nil
+	}
+	if lastHadToolCalls {
+		// Return the partial transcript with the error instead of nil: an
+		// executor that ran out of steps has still run every tool call so
+		// far (files written, commands executed), and its caller needs that
+		// record to report progress. Handing back nil is what forces a
+		// delegating parent to blindly resend the same task.
+		return res, fmt.Errorf("%w (%d)", ErrMaxSteps, a.maxSteps)
+	}
+	return res, nil
 }
 
 // shouldStop evaluates all registered stop conditions.

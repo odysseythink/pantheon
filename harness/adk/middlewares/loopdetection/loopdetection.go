@@ -104,6 +104,16 @@ type TypedConfig[M adk.MessageType] struct {
 	// MaxTrackedScopes caps how many run scopes keep state at once (LRU
 	// eviction). Defaults to DefaultMaxTracked.
 	MaxTrackedScopes int
+	// IgnoreTools lists tool names excluded from detection. A model call set is
+	// hashed from its non-ignored calls only, and a call set made up entirely
+	// of ignored tools is not tracked at all.
+	//
+	// This exists for bookkeeping tools (odyBox's write_todos): repeating them
+	// with identical arguments is harmless — nothing is executed, nothing
+	// changes — so letting them alone drive a hard stop kills a working turn
+	// for a no-op. Real repetition (same file read, same command) still hashes
+	// and still trips the cap.
+	IgnoreTools []string
 	// OnLoopCapped, when set, fires exactly once from AfterAgent after a run
 	// whose hard stop triggered. This is the notification channel for hosts
 	// outside the framework (e.g. odyBox): the run-scope context stamped by
@@ -136,8 +146,9 @@ type TypedMiddleware[M adk.MessageType] struct {
 
 	mu      sync.Mutex
 	scopes  map[string]*scopeState
-	order   []string // LRU touch order of scope IDs
+	order   []string          // LRU touch order of scope IDs
 	maxKeys int
+	ignored map[string]struct{} // IgnoreTools as a set (nil when unset)
 }
 
 // NewTyped creates the middleware, generic over message type M.
@@ -174,6 +185,30 @@ func (m *TypedMiddleware[M]) normalize() {
 		m.cfg.MaxTrackedScopes = DefaultMaxTracked
 	}
 	m.maxKeys = m.cfg.MaxTrackedScopes
+	if len(m.cfg.IgnoreTools) > 0 {
+		m.ignored = make(map[string]struct{}, len(m.cfg.IgnoreTools))
+		for _, name := range m.cfg.IgnoreTools {
+			if name = strings.TrimSpace(name); name != "" {
+				m.ignored[name] = struct{}{}
+			}
+		}
+	}
+}
+
+// significant drops ignored tool calls before hashing. Returns nil when the
+// whole call set was bookkeeping, which callers treat as "nothing to track".
+func (m *TypedMiddleware[M]) significant(infos []toolCallInfo) []toolCallInfo {
+	if len(m.ignored) == 0 {
+		return infos
+	}
+	out := infos[:0:0]
+	for _, info := range infos {
+		if _, skip := m.ignored[info.name]; skip {
+			continue
+		}
+		out = append(out, info)
+	}
+	return out
 }
 
 // scopeCtxKey stamps the per-run scope ID into the context.
@@ -312,6 +347,10 @@ func (m *TypedMiddleware[M]) afterModelMsg(ctx context.Context, state *adk.Typed
 	for _, tc := range last.ToolCalls {
 		infos = append(infos, toolCallInfo{name: tc.Function.Name, args: tc.Function.Arguments})
 	}
+	infos = m.significant(infos)
+	if len(infos) == 0 {
+		return ctx, state, nil
+	}
 
 	id, _ := ctx.Value(scopeCtxKey{}).(string)
 	hash := hashToolCalls(infos)
@@ -360,6 +399,7 @@ func (m *TypedMiddleware[M]) afterModelAgentic(ctx context.Context, state *adk.T
 			infos = append(infos, toolCallInfo{name: block.FunctionToolCall.Name, args: block.FunctionToolCall.Arguments})
 		}
 	}
+	infos = m.significant(infos)
 	if len(infos) == 0 {
 		return ctx, state, nil
 	}
