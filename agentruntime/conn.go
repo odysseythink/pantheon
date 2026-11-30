@@ -95,7 +95,9 @@ func DefaultSpawn(cfg RunnerConfig, cwd string) (*AgentConn, error) {
 	}
 
 	proc := &agentProcess{cmd: cmd, stdin: stdin, stdout: stdout, stderrTail: stderrTail}
-	conn := NewAgentConn(stdout, stdin)
+	// StdioBufferLimit is the per-frame ndjson cap on the read loop, wired in
+	// at construction (newRPCConn defaults it when unset).
+	conn := newAgentConn(stdout, stdin, cfg.StdioBufferLimit)
 	conn.proc = proc
 	conn.cfg = cfg
 
@@ -134,7 +136,8 @@ var SpawnAgent = DefaultSpawn
 // kill terminates the agent and its whole process tree. Killing the direct
 // child alone leaves the interpreter it launched (node/python) alive and still
 // holding the pipes, so the kill has to take the descendants too: taskkill /T
-// on Windows (which has no process groups), a process-group signal elsewhere.
+// on Windows (which has no process groups), SIGKILL to the child's process
+// group elsewhere (the child is a group leader, see sysProcAttrHideWindow).
 func (p *agentProcess) kill() {
 	if p.cmd == nil || p.cmd.Process == nil {
 		return
@@ -143,8 +146,8 @@ func (p *agentProcess) kill() {
 		kill := exec.Command("taskkill", "/T", "/F", "/PID", fmt.Sprint(p.cmd.Process.Pid))
 		kill.SysProcAttr = sysProcAttrHideWindow()
 		_ = kill.Run()
-	} else if p.cmd.Process != nil {
-		_ = p.cmd.Process.Kill()
+	} else {
+		killProcessGroup(p.cmd.Process.Pid)
 	}
 }
 
@@ -166,13 +169,21 @@ type AgentConn struct {
 	onClose      func()
 }
 
+// NewAgentConn wires a connection over an already-running agent's stdio with
+// the default per-frame size limit.
 func NewAgentConn(stdout io.Reader, stdin io.WriteCloser) *AgentConn {
+	return newAgentConn(stdout, stdin, 0)
+}
+
+// newAgentConn is NewAgentConn with an explicit per-frame size limit
+// (maxFrameBytes <= 0 selects DefaultStdioBufferLimit).
+func newAgentConn(stdout io.Reader, stdin io.WriteCloser, maxFrameBytes int64) *AgentConn {
 	c := &AgentConn{}
 	c.rpc = newRPCConn(stdout, stdin, c.handleRequest, c.handleNotification, func() {
 		if c.onClose != nil {
 			c.onClose()
 		}
-	})
+	}, maxFrameBytes)
 	return c
 }
 
@@ -241,7 +252,9 @@ func (c *AgentConn) Cancel(sessionID string) {
 	_ = c.rpc.notify("session/cancel", map[string]any{"sessionId": sessionID})
 }
 
-// Close terminates the connection and the agent process tree.
+// Close terminates the connection and the agent process tree. The RPC layer
+// is closed by its read loop (the close-path owner) when the agent's stdout
+// hits EOF after the process tree dies; Close only signals the shutdown.
 func (c *AgentConn) Close() error {
 	if c.closed.Swap(true) {
 		return nil
@@ -250,7 +263,6 @@ func (c *AgentConn) Close() error {
 		_ = c.proc.stdin.Close()
 		c.proc.kill()
 	}
-	c.rpc.Close(io.EOF)
 	return nil
 }
 

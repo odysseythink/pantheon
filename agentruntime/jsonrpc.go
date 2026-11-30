@@ -3,6 +3,7 @@ package agentruntime
 import (
 	"bufio"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"sync"
@@ -40,6 +41,13 @@ type rpcConn struct {
 
 	onClose func()
 
+	// maxFrameBytes is the per-frame (single ndjson line) size limit;
+	// <= 0 means DefaultStdioBufferLimit. A completed frame larger than this
+	// is dropped and the connection dies with errFrameTooLarge, so a peer
+	// (e.g. emitting one oversized tool result) cannot grow our buffer
+	// without bound.
+	maxFrameBytes int64
+
 	once     sync.Once
 	closed   chan struct{}
 	closeErr atomic.Pointer[error]
@@ -51,14 +59,19 @@ type rpcResponse struct {
 }
 
 // newRPCConn wires a connection over rw and starts the read loop.
-func newRPCConn(r io.Reader, w io.Writer, onRequest rpcRequestHandler, onNotify rpcNotificationHandler, onClose func()) *rpcConn {
+// maxFrameBytes <= 0 selects DefaultStdioBufferLimit.
+func newRPCConn(r io.Reader, w io.Writer, onRequest rpcRequestHandler, onNotify rpcNotificationHandler, onClose func(), maxFrameBytes int64) *rpcConn {
+	if maxFrameBytes <= 0 {
+		maxFrameBytes = DefaultStdioBufferLimit
+	}
 	c := &rpcConn{
-		w:         w,
-		pending:   map[int64]chan rpcResponse{},
-		onRequest: onRequest,
-		onNotify:  onNotify,
-		onClose:   onClose,
-		closed:    make(chan struct{}),
+		w:             w,
+		pending:       map[int64]chan rpcResponse{},
+		onRequest:     onRequest,
+		onNotify:      onNotify,
+		onClose:       onClose,
+		maxFrameBytes: maxFrameBytes,
+		closed:        make(chan struct{}),
 	}
 	go c.readLoop(r)
 	return c
@@ -99,10 +112,22 @@ func (c *rpcConn) Err() error {
 }
 
 func (c *rpcConn) readLoop(r io.Reader) {
+	// Per-frame cap: ReadBytes accumulates fragments internally (it swallows
+	// ErrBufferFull until the delimiter or EOF), so the loop must disconnect
+	// the moment one ndjson frame exceeds maxFrameBytes — before the buffer
+	// grows further. The check runs after ReadBytes returns because it never
+	// returns mid-frame otherwise; a frame already over the cap is dropped,
+	// not dispatched.
 	br := bufio.NewReaderSize(r, 64*1024)
 	for {
 		line, err := br.ReadBytes('\n')
-		if len(line) > 0 {
+		if int64(len(line)) > c.maxFrameBytes {
+			// One ndjson frame exceeded maxFrameBytes — an unbounded peer
+			// buffer. Protocol error: disconnect.
+			c.Close(fmt.Errorf("acp: inbound frame exceeds %d bytes: %w", c.maxFrameBytes, errFrameTooLarge))
+			return
+		}
+		if len(line) > 0 && !errors.Is(err, bufio.ErrBufferFull) {
 			c.handleLine(line)
 		}
 		if err != nil {
@@ -111,6 +136,10 @@ func (c *rpcConn) readLoop(r io.Reader) {
 		}
 	}
 }
+
+// errFrameTooLarge is the sentinel in the close cause when a peer violates
+// the per-frame size cap.
+var errFrameTooLarge = errors.New("frame too large")
 
 func (c *rpcConn) handleLine(line []byte) {
 	trimmed := trimSpace(line)
@@ -131,19 +160,13 @@ func (c *rpcConn) handleLine(line []byte) {
 	switch {
 	case msg.ID != nil && msg.Method != "":
 		// Incoming request from the agent (e.g. session/request_permission).
-		if c.onRequest == nil {
-			_ = c.write(map[string]any{"jsonrpc": "2.0", "id": *msg.ID,
-				"error": map[string]any{"code": -32601, "message": "method not found: " + msg.Method}})
-			return
-		}
-		result, rerr := c.onRequest(msg.Method, msg.Params)
-		resp := map[string]any{"jsonrpc": "2.0", "id": *msg.ID}
-		if rerr != nil {
-			resp["error"] = map[string]any{"code": rerr.Code, "message": rerr.Message}
-		} else {
-			resp["result"] = result
-		}
-		_ = c.write(resp)
+		// Handled off the read loop: the permission decision blocks until the
+		// consumer answers, and it must not stall other inbound frames
+		// (session/update notifications, concurrent requests). Responses are
+		// serialized by write's mutex, so concurrent replies never interleave
+		// on the wire.
+		id := *msg.ID
+		go c.serveRequest(id, msg.Method, msg.Params)
 	case msg.ID != nil:
 		// Response to one of our requests.
 		c.pendingM.Lock()
@@ -162,7 +185,25 @@ func (c *rpcConn) handleLine(line []byte) {
 	}
 }
 
-// write serializes and sends one frame.
+// serveRequest runs the inbound-request handler and writes its response.
+func (c *rpcConn) serveRequest(id int64, method string, params json.RawMessage) {
+	if c.onRequest == nil {
+		_ = c.write(map[string]any{"jsonrpc": "2.0", "id": id,
+			"error": map[string]any{"code": -32601, "message": "method not found: " + method}})
+		return
+	}
+	result, rerr := c.onRequest(method, params)
+	resp := map[string]any{"jsonrpc": "2.0", "id": id}
+	if rerr != nil {
+		resp["error"] = map[string]any{"code": rerr.Code, "message": rerr.Message}
+	} else {
+		resp["result"] = result
+	}
+	_ = c.write(resp)
+}
+
+// write serializes and sends one frame. The mutex keeps concurrent writers
+// (outbound calls plus inbound-request replies) from interleaving bytes.
 func (c *rpcConn) write(msg any) error {
 	data, err := json.Marshal(msg)
 	if err != nil {

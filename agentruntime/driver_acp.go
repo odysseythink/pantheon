@@ -20,15 +20,15 @@ func NewACPDriver() Driver { return acpDriver{} }
 // Spawn launches the agent and returns a Session that streams RuntimeEvent.
 func (acpDriver) Spawn(ctx context.Context, opts SpawnOptions) (Session, error) {
 	cfg := RunnerConfig{
-		Command:         opts.Command,
-		Args:            opts.Args,
-		Env:             opts.Env,
-		ToolParseMode:   string(ParseCallTitle),
-		StdioBufferLimt: int64(opts.StdioBufferLimit),
-		ClientInfo:      opts.ClientInfo,
+		Command:          opts.Command,
+		Args:             opts.Args,
+		Env:              opts.Env,
+		ToolParseMode:    string(ParseCallTitle),
+		StdioBufferLimit: int64(opts.StdioBufferLimit),
+		ClientInfo:       opts.ClientInfo,
 	}
-	if cfg.StdioBufferLimt <= 0 {
-		cfg.StdioBufferLimt = DefaultStdioBufferLimit
+	if cfg.StdioBufferLimit <= 0 {
+		cfg.StdioBufferLimit = DefaultStdioBufferLimit
 	}
 	conn, err := SpawnAgent(cfg, opts.Cwd)
 	if err != nil {
@@ -42,6 +42,14 @@ func (acpDriver) Spawn(ctx context.Context, opts SpawnOptions) (Session, error) 
 }
 
 // acpSession bridges AgentConn callbacks onto the Session event stream.
+//
+// Event-channel ownership: s.events has a single producer side — onUpdate,
+// onPermission, and Prompt all run on the AgentConn read loop (or its
+// per-request handler goroutines), and emit blocks when the buffer is full
+// rather than dropping events. The channel is closed by exactly one place:
+// the watcher goroutine started in newACPSession, after conn.Done() fires.
+// Since conn.Done() only fires once the read loop has exited, no producer is
+// still running at close time — there is no send-on-closed race.
 type acpSession struct {
 	conn   *AgentConn
 	events chan RuntimeEvent
@@ -67,23 +75,35 @@ func newACPSession(conn *AgentConn) *acpSession {
 	}
 	conn.OnUpdate(s.onUpdate)
 	conn.OnPermission(s.onPermission)
-	conn.OnClose(s.closeEvents)
+	// Producer-owned close: wait for the conn to die (read loop exited), then
+	// release pending permission waiters and close the event stream.
 	go func() {
 		<-conn.Done()
-		s.closeEvents()
+		s.once.Do(func() { close(s.done) })
+		s.failPendingPerms()
+		close(s.events)
 	}()
 	return s
 }
 
-func (s *acpSession) closeEvents() {
-	s.once.Do(func() { close(s.events) })
+// failPendingPerms releases every goroutine blocked in onPermission so they
+// answer the agent with an error instead of leaking past the session's end.
+func (s *acpSession) failPendingPerms() {
+	s.permMu.Lock()
+	defer s.permMu.Unlock()
+	for id, ch := range s.perms {
+		delete(s.perms, id)
+		ch <- permOutcome{err: &RPCError{Code: -32000, Message: "session closed"}}
+	}
 }
 
+// emit blocks until the event is queued or the session is done: events are
+// never silently dropped, and a stalled consumer applies backpressure instead
+// of losing tool_call bursts.
 func (s *acpSession) emit(ev RuntimeEvent) {
 	select {
 	case s.events <- ev:
 	case <-s.done:
-	default:
 	}
 }
 
@@ -96,6 +116,10 @@ func (s *acpSession) onUpdate(update map[string]any) {
 	}
 	switch kind {
 	case "agent_message_chunk", "agent_thought_chunk":
+		// agent_thought_chunk: the old odyBox runtime ignored thought chunks;
+		// this driver intentionally maps them to EventText under the new
+		// RuntimeEvent semantics — telling thoughts from messages is the
+		// consumer's business.
 		if content, ok := update["content"].(map[string]any); ok {
 			if text, _ := content["text"].(string); text != "" {
 				s.emit(RuntimeEvent{Kind: EventText, Text: text})
@@ -134,6 +158,8 @@ func rawJSON(v any) json.RawMessage {
 
 // onPermission is the AgentConn callback; it surfaces a permission_request
 // event and blocks until Respond supplies the answer (or the session dies).
+// It runs on its own goroutine off the RPC read loop, so a pending decision
+// never stalls inbound session/update frames.
 func (s *acpSession) onPermission(sessionID string, params map[string]any) (any, *RPCError) {
 	s.permMu.Lock()
 	s.permSeq++

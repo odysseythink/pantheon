@@ -3,6 +3,7 @@ package agentruntime
 import (
 	"encoding/json"
 	"io"
+	"strings"
 	"testing"
 	"time"
 )
@@ -12,8 +13,8 @@ import (
 func pipePair(onServerReq rpcRequestHandler, onServerNotify rpcNotificationHandler) (*rpcConn, *rpcConn) {
 	cR, cW := io.Pipe()
 	sR, sW := io.Pipe()
-	client := newRPCConn(cR, sW, nil, nil, nil)
-	server := newRPCConn(sR, cW, onServerReq, onServerNotify, nil)
+	client := newRPCConn(cR, sW, nil, nil, nil, 0)
+	server := newRPCConn(sR, cW, onServerReq, onServerNotify, nil, 0)
 	return client, server
 }
 
@@ -95,6 +96,63 @@ func TestIncomingRequestAnswered(t *testing.T) {
 	if json.Unmarshal(res, &got) != nil || got.Echo != "anything" {
 		t.Fatalf("bad result: %s", res)
 	}
+}
+
+// TestOversizeFrameClosesConn pins the per-frame size cap: a peer that emits
+// a single ndjson frame larger than maxFrameBytes (e.g. an unbounded tool
+// result) must not be buffered forever — the connection dies with an explicit
+// frame-too-large error.
+func TestOversizeFrameClosesConn(t *testing.T) {
+	cR, cW := io.Pipe()
+	sR, sW := io.Pipe()
+	client := newRPCConn(cR, sW, nil, nil, nil, 64)
+	server := newRPCConn(sR, cW, nil, nil, nil, 0)
+	defer server.Close(nil)
+
+	// One frame larger than the 64-byte cap, terminated by a newline: the read
+	// loop must disconnect instead of dispatching the oversize frame. (A
+	// newline-free stream only closes on EOF — see readLoop's comment.)
+	go func() { _, _ = cW.Write(append(make([]byte, 4096), '\n')) }()
+
+	select {
+	case <-client.Done():
+	case <-time.After(2 * time.Second):
+		t.Fatal("connection did not close on oversize frame")
+	}
+	err := client.Err()
+	if err == nil || !strings.Contains(err.Error(), "too large") {
+		t.Fatalf("Err = %v, want a frame-too-large error", err)
+	}
+}
+
+// TestSlowRequestHandlerDoesNotBlockReadLoop pins the fix for the read loop
+// stalling while a permission decision blocks: inbound frames must keep
+// flowing while an earlier request is still undecided.
+func TestSlowRequestHandlerDoesNotBlockReadLoop(t *testing.T) {
+	release := make(chan struct{})
+	sawNotify := make(chan struct{})
+	client, server := pipePair(
+		func(method string, params json.RawMessage) (any, *RPCError) {
+			<-release // simulate a permission decision waiting on the user
+			return map[string]any{"ok": true}, nil
+		},
+		func(method string, params json.RawMessage) { close(sawNotify) },
+	)
+	defer client.Close(nil)
+	defer server.Close(nil)
+
+	// First request occupies the (slow) handler.
+	go func() { _, _ = client.call("session/request_permission", nil) }()
+	// A notification arriving while the handler blocks must still be observed.
+	if err := client.notify("session/update", map[string]any{"a": 1}); err != nil {
+		t.Fatalf("notify: %v", err)
+	}
+	select {
+	case <-sawNotify:
+	case <-time.After(2 * time.Second):
+		t.Fatal("read loop stalled behind the blocking request handler")
+	}
+	close(release)
 }
 
 func TestTrimSpace(t *testing.T) {

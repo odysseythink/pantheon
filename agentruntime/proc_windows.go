@@ -12,3 +12,8 @@ func sysProcAttrHideWindow() *syscall.SysProcAttr {
 		CreationFlags: 0x08000000, // CREATE_NO_WINDOW
 	}
 }
+
+// killProcessGroup is unused on Windows: kill() goes through taskkill /T,
+// which takes down the whole process tree (Windows has no POSIX-style
+// process groups to signal).
+func killProcessGroup(pid int) {}

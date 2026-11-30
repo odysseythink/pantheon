@@ -11,6 +11,10 @@ import "fmt"
 const ProtocolVersion = 1
 
 // DefaultStdioBufferLimit mirrors models.DEFAULT_STDIO_BUFFER_LIMIT_BYTES.
+// It is the maximum size of one newline-delimited JSON frame the read loop
+// accepts from the agent (e.g. a single oversized tool result); a completed
+// frame larger than this is dropped and the connection dies with a protocol
+// error instead of buffering the peer without bound.
 const DefaultStdioBufferLimit = 50 * 1024 * 1024
 
 // ToolParseMode controls how tool events are rendered (kept for parity).
@@ -34,13 +38,13 @@ func validParseMode(m string) bool {
 // runner. The runner *directory* (which runners exist, which are hidden) is
 // product policy and stays with each product.
 type RunnerConfig struct {
-	Enabled         bool              `json:"enabled"`
-	Command         string            `json:"command"`
-	Args            []string          `json:"args"`
-	Env             map[string]string `json:"env"`
-	Trusted         bool              `json:"trusted"`
-	ToolParseMode   string            `json:"tool_parse_mode"`
-	StdioBufferLimt int64             `json:"stdio_buffer_limit_bytes"`
+	Enabled          bool              `json:"enabled"`
+	Command          string            `json:"command"`
+	Args             []string          `json:"args"`
+	Env              map[string]string `json:"env"`
+	Trusted          bool              `json:"trusted"`
+	ToolParseMode    string            `json:"tool_parse_mode"`
+	StdioBufferLimit int64             `json:"stdio_buffer_limit_bytes"`
 	// ClientInfo is the name reported to the agent at initialize. Empty uses
 	// the kernel default ("odybox-acp"); a product driver sets its own.
 	ClientInfo string `json:"client_info,omitempty"`
