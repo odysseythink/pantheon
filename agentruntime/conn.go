@@ -9,7 +9,6 @@ package agentruntime
 
 import (
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -326,6 +325,3 @@ func mapKeys(m map[string]any) []string {
 	return keys
 }
 
-// Ensure errors import is used (kept for parity with the source file's
-// error-handling surface).
-var _ = errors.New
