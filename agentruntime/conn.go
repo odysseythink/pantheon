@@ -294,15 +294,11 @@ func (c *AgentConn) handleRequest(method string, params json.RawMessage) (any, *
 	if method != "session/request_permission" {
 		return nil, &RPCError{Code: -32601, Message: "unsupported client method: " + method}
 	}
-	var p struct {
-		SessionID string         `json:"sessionId"`
-		Raw       map[string]any `json:"-"`
-	}
-	_ = json.Unmarshal(params, &p)
 	var raw map[string]any
 	_ = json.Unmarshal(params, &raw)
+	sessionID, _ := raw["sessionId"].(string)
 	if c.onPermission != nil {
-		return c.onPermission(p.SessionID, raw)
+		return c.onPermission(sessionID, raw)
 	}
 	// No decision maker attached: cancel — never silently allow.
 	return map[string]any{"outcome": map[string]any{"outcome": "cancelled"}}, nil
@@ -324,4 +320,3 @@ func mapKeys(m map[string]any) []string {
 	}
 	return keys
 }
-
