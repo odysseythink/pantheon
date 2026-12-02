@@ -82,6 +82,40 @@ const (
 	DefaultNameWindowSize    = 50 // must be >= NameHardLimit to ever reach it
 )
 
+// CapLayer tags which detection layer produced a hard stop.
+const (
+	// CapLayerCallSet is the identical-call-set (hash) layer.
+	CapLayerCallSet = "call_set"
+	// CapLayerToolName is the same-tool-name (frequency) layer.
+	CapLayerToolName = "tool_name"
+)
+
+// CapCall is one tool call from the set that tripped a hard stop, with the
+// raw JSON arguments exactly as the model delivered them. Hosts derive the
+// loop target from Args (e.g. read_file's file_path) instead of the
+// middleware guessing per-tool semantics.
+type CapCall struct {
+	Name string
+	Args string
+}
+
+// CapInfo describes why a hard stop fired. It is delivered to OnLoopCapped so
+// a host can record the event (layer, target, count) and escalate: one turn's
+// cap alone rarely changes a model's behavior, the host needs the history.
+type CapInfo struct {
+	// Layer is CapLayerCallSet or CapLayerToolName.
+	Layer string
+	// Calls is the call set that tripped the cap (one entry for the name
+	// layer; the whole set for the hash layer).
+	Calls []CapCall
+	// ToolName is the offending tool for CapLayerToolName trips; empty
+	// otherwise (hosts read Calls for the hash layer).
+	ToolName string
+	// Count is the observed repeat count at trip time (identical call sets
+	// for the hash layer, window occurrences for the name layer).
+	Count int
+}
+
 const (
 	warningMessage = "[LOOP DETECTED] You are repeating the same tool calls. " +
 		"Stop repeating them and wrap up now: finish the task with what you " +
@@ -158,9 +192,11 @@ type TypedConfig[M adk.MessageType] struct {
 	// outside the framework (e.g. odyBox): the run-scope context stamped by
 	// BeforeAgent never escapes the agent run, so external callers cannot
 	// use ConsumeStopReason — they observe the cap through this callback.
-	// The callback receives the run-scope context and runs outside the
+	// The callback receives the run-scope context and a structured CapInfo
+	// (which layer fired, the tripping calls, the repeat count) so a host can
+	// persist the event and escalate across turns. It runs outside the
 	// middleware lock; it must be non-blocking and goroutine-safe.
-	OnLoopCapped func(ctx context.Context)
+	OnLoopCapped func(ctx context.Context, info CapInfo)
 }
 
 // Config is the default configuration type using *schema.Message.
@@ -173,8 +209,13 @@ type scopeState struct {
 	warned     map[string]struct{} // hashes already warned; pruned when out of window
 	pending    []string            // warnings to inject at the next model call
 	capped     bool                // set when the hard stop fired this run
+	cap        CapInfo             // why the hard stop fired (for OnLoopCapped)
 	names      []string            // sliding window of tool names, one entry per call
 	nameWarned map[string]struct{} // tool names already warned; pruned when out of window
+	// seeded marks a scope whose ID came from WithScopeSeed. Seeded scopes
+	// keep their windows across runs (one budget for a turn's continuation
+	// runs); unseeded scopes are wiped with their run.
+	seeded bool
 }
 
 // TypedMiddleware detects and breaks repetitive tool call loops, generic over
@@ -274,11 +315,42 @@ func (m *TypedMiddleware[M]) significant(infos []toolCallInfo) []toolCallInfo {
 // scopeCtxKey stamps the per-run scope ID into the context.
 type scopeCtxKey struct{}
 
+// scopeSeedCtxKey carries a caller-supplied scope seed (WithScopeSeed).
+type scopeSeedCtxKey struct{}
+
+// WithScopeSeed makes the next run reuse the detection budget identified by
+// seed instead of stamping a fresh per-run scope. Hosts use one seed for all
+// budget-continuation runs of a single user turn, so a loop split across
+// continuations is measured as one loop instead of N clean runs.
+//
+// Only the outermost run sees the seed: a run whose ctx already carries a
+// scope (subagent execution inside a host run) always stamps a fresh scope,
+// so a host loop cannot pre-cap every child.
+func WithScopeSeed(ctx context.Context, seed string) context.Context {
+	return context.WithValue(ctx, scopeSeedCtxKey{}, seed)
+}
+
 // BeforeAgent stamps a fresh scope ID into the context. The returned context
 // propagates through the whole run (framework contract: BeforeAgent's context
 // is the run context), so Before/AfterModelRewriteState see exactly one scope
 // per agent run — host and subagent runs each get their own budget.
+//
+// A seeded run (WithScopeSeed, outermost only) reuses the seed as its scope
+// ID and keeps the windows across runs; everything else is per-run.
 func (m *TypedMiddleware[M]) BeforeAgent(ctx context.Context, runCtx *adk.ChatModelAgentContext) (context.Context, *adk.ChatModelAgentContext, error) {
+	if seed, ok := ctx.Value(scopeSeedCtxKey{}).(string); ok {
+		if seed = strings.TrimSpace(seed); seed != "" {
+			if _, nested := ctx.Value(scopeCtxKey{}).(string); !nested {
+				m.mu.Lock()
+				s := m.getScopeLocked(seed)
+				s.seeded = true
+				s.capped = false
+				s.cap = CapInfo{}
+				m.mu.Unlock()
+				return context.WithValue(ctx, scopeCtxKey{}, seed), runCtx, nil
+			}
+		}
+	}
 	var buf [8]byte
 	if _, err := rand.Read(buf[:]); err != nil {
 		// Random failure is not worth failing the run over; time-derived ID.
@@ -294,11 +366,23 @@ func (m *TypedMiddleware[M]) BeforeAgent(ctx context.Context, runCtx *adk.ChatMo
 func (m *TypedMiddleware[M]) AfterAgent(ctx context.Context, _ *adk.TypedChatModelAgentState[M]) (context.Context, error) {
 	id, _ := ctx.Value(scopeCtxKey{}).(string)
 	m.mu.Lock()
-	capped := false
+	var (
+		capped bool
+		info   CapInfo
+	)
 	if s, ok := m.scopes[id]; ok {
 		if s.capped {
 			capped = true
-			*s = scopeState{capped: true}
+			info = s.cap
+			s.pending = nil
+			if !s.seeded {
+				*s = scopeState{capped: true}
+			}
+			// Seeded scopes keep their windows (the next continuation run of
+			// the same turn continues the budget where this one stopped);
+			// only queued warnings die with the run.
+		} else if s.seeded {
+			s.pending = nil
 		} else {
 			delete(m.scopes, id)
 			m.removeKey(id)
@@ -309,7 +393,7 @@ func (m *TypedMiddleware[M]) AfterAgent(ctx context.Context, _ *adk.TypedChatMod
 	// Fire outside the lock: the callback may log, emit frames, or touch
 	// other subsystems — none of that may hold the middleware mutex.
 	if capped && cb != nil {
-		cb(ctx)
+		cb(ctx, info)
 	}
 	return ctx, nil
 }
@@ -529,12 +613,14 @@ func (m *TypedMiddleware[M]) track(scopeID string, infos []toolCallInfo) trackDe
 	s := m.getScopeLocked(scopeID)
 
 	// Layer 1: identical call sets.
-	if m.trackCallSetLocked(s, hashToolCalls(infos)) == trackHardStop {
+	if d, count := m.trackCallSetLocked(s, hashToolCalls(infos)); d == trackHardStop {
+		s.cap = CapInfo{Layer: CapLayerCallSet, Count: count, Calls: toCapCalls(infos)}
 		return trackHardStop
 	}
 
 	// Layer 2: same tool name, any arguments.
-	if d := m.trackToolNamesLocked(s, infos); d == trackHardStopByName {
+	if d, info := m.trackToolNamesLocked(s, infos); d == trackHardStopByName {
+		s.cap = info
 		return d
 	}
 
@@ -548,9 +634,19 @@ func (m *TypedMiddleware[M]) track(scopeID string, infos []toolCallInfo) trackDe
 	return trackNone
 }
 
-// trackCallSetLocked is the original identical-call-set detector.
+// toCapCalls copies the tripping call set into the host-facing CapInfo form.
+func toCapCalls(infos []toolCallInfo) []CapCall {
+	out := make([]CapCall, len(infos))
+	for i, info := range infos {
+		out[i] = CapCall{Name: info.name, Args: info.args}
+	}
+	return out
+}
+
+// trackCallSetLocked is the original identical-call-set detector. The second
+// return value is the observed repeat count for the hash (0 when untracked).
 // Must hold m.mu.
-func (m *TypedMiddleware[M]) trackCallSetLocked(s *scopeState, hash string) trackDecision {
+func (m *TypedMiddleware[M]) trackCallSetLocked(s *scopeState, hash string) (trackDecision, int) {
 	s.hashes = append(s.hashes, hash)
 	if len(s.hashes) > m.cfg.WindowSize {
 		s.hashes = s.hashes[len(s.hashes)-m.cfg.WindowSize:]
@@ -578,26 +674,26 @@ func (m *TypedMiddleware[M]) trackCallSetLocked(s *scopeState, hash string) trac
 
 	if count >= m.cfg.HardLimit {
 		s.capped = true
-		return trackHardStop
+		return trackHardStop, count
 	}
 	if count >= m.cfg.WarnThreshold {
 		if _, dup := s.warned[hash]; dup {
-			return trackWarn // already warned once for this loop; stay silent
+			return trackWarn, count // already warned once for this loop; stay silent
 		}
 		s.warned[hash] = struct{}{}
 		m.queueWarningLocked(s, warningMessage)
-		return trackWarn
+		return trackWarn, count
 	}
-	return trackNone
+	return trackNone, count
 }
 
 // trackToolNamesLocked counts per-tool-name occurrences across the name
 // window, one window entry per call (not per call set). Ignored tools were
 // already dropped by significant(), so write_todos can never trip this.
 // Must hold m.mu.
-func (m *TypedMiddleware[M]) trackToolNamesLocked(s *scopeState, infos []toolCallInfo) trackDecision {
+func (m *TypedMiddleware[M]) trackToolNamesLocked(s *scopeState, infos []toolCallInfo) (trackDecision, CapInfo) {
 	if m.cfg.NameWarnThreshold < 0 {
-		return trackNone // layer disabled
+		return trackNone, CapInfo{} // layer disabled
 	}
 
 	worst := trackNone
@@ -632,7 +728,12 @@ func (m *TypedMiddleware[M]) trackToolNamesLocked(s *scopeState, infos []toolCal
 
 		if count >= m.cfg.NameHardLimit {
 			s.capped = true
-			return trackHardStopByName
+			return trackHardStopByName, CapInfo{
+				Layer:    CapLayerToolName,
+				ToolName: info.name,
+				Count:    count,
+				Calls:    []CapCall{{Name: info.name, Args: info.args}},
+			}
 		}
 		if count >= m.cfg.NameWarnThreshold {
 			if _, dup := s.nameWarned[info.name]; !dup {
@@ -644,7 +745,7 @@ func (m *TypedMiddleware[M]) trackToolNamesLocked(s *scopeState, infos []toolCal
 			}
 		}
 	}
-	return worst
+	return worst, CapInfo{}
 }
 
 // queueWarningLocked appends a wrap-up warning, de-duplicated and capped.

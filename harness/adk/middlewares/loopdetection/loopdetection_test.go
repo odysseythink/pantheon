@@ -372,7 +372,7 @@ func TestOnLoopCappedCallbackFires(t *testing.T) {
 	m := newMW(t, &Config{
 		WarnThreshold: 2,
 		HardLimit:     3,
-		OnLoopCapped: func(ctx context.Context) {
+		OnLoopCapped: func(ctx context.Context, _ CapInfo) {
 			fired++
 			// The callback receives the run-scope ctx: the scope ID stamped
 			// by BeforeAgent must be visible inside it.
@@ -406,7 +406,7 @@ func TestOnLoopCappedCallbackFires(t *testing.T) {
 // must not fire the callback.
 func TestOnLoopCappedNotFiredOnCleanRun(t *testing.T) {
 	var fired int
-	m := newMW(t, &Config{OnLoopCapped: func(context.Context) { fired++ }})
+	m := newMW(t, &Config{OnLoopCapped: func(context.Context, CapInfo) { fired++ }})
 	ctx := scopeCtx(t, m)
 	if _, _, err := m.AfterModelRewriteState(ctx, hookState(), &adk.ModelContext{}); err != nil {
 		t.Fatalf("AfterModelRewriteState error: %v", err)
