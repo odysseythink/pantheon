@@ -68,6 +68,18 @@ const (
 	DefaultHardLimit     = 5  // force-stop after 5 identical call sets
 	DefaultWindowSize    = 20 // track last N tool call sets
 	DefaultMaxTracked    = 100
+
+	// Second layer (DeerFlow's per-tool-type frequency): the hash layer above
+	// only sees *identical* call sets, so a model that re-reads one file while
+	// jittering the offset/limit slips through it completely. thr_e4fa58e1
+	// (2026-12-02) issued 26 consecutive read_file calls on one file with a
+	// slightly different range each time; the hard stop only fired because
+	// five of those ranges happened to collide, which is luck, not coverage.
+	// This layer counts *tool names* instead of call-set hashes, so varying
+	// arguments no longer hide the repetition.
+	DefaultNameWarnThreshold = 30 // warn after 30 calls of one tool in window
+	DefaultNameHardLimit     = 50 // force-stop after 50 calls of one tool
+	DefaultNameWindowSize    = 50 // must be >= NameHardLimit to ever reach it
 )
 
 const (
@@ -78,6 +90,18 @@ const (
 		"tool or different arguments, then answer."
 	forcedStopMessage = "[FORCED STOP] Repeated tool calls exceeded the safety " +
 		"limit. Produce your final answer with the results collected so far."
+	// nameWarningMessage is the frequency layer's wording: the arguments keep
+	// changing, so telling the model "you are repeating the same call" would
+	// be false — it must be told that re-running one tool with new arguments
+	// is itself the loop.
+	nameWarningMessage = "[LOOP DETECTED] You have called the same tool many times " +
+		"in a row with slightly different arguments. That is a loop: the extra " +
+		"calls are not producing new information. Stop investigating and act on " +
+		"what you already have — perform the edit/write you keep announcing, then " +
+		"answer. If a write keeps failing, say so instead of re-reading."
+	nameForcedStopMessage = "[FORCED STOP] One tool was called too many times in a " +
+		"row. Produce your final answer with the results collected so far, and " +
+		"state plainly what you could not complete."
 
 	// maxPendingWarningsPerRun caps the transient warning queue per run scope
 	// (DeerFlow parity: _MAX_PENDING_WARNINGS_PER_RUN).
@@ -101,6 +125,21 @@ type TypedConfig[M adk.MessageType] struct {
 	// WindowSize is the size of the sliding window tracking recent call-set
 	// hashes. Defaults to DefaultWindowSize.
 	WindowSize int
+	// NameWarnThreshold is the number of calls to a *single tool name* inside
+	// the name window before a wrap-up warning is queued. This is the layer
+	// that catches loops with varying arguments (re-reading one file with a
+	// different offset/limit each time), which the call-set hash cannot see.
+	// Defaults to DefaultNameWarnThreshold; negative disables the layer.
+	NameWarnThreshold int
+	// NameHardLimit is the number of calls to a single tool name inside the
+	// name window before the response is force-stopped. Forced strictly
+	// greater than NameWarnThreshold. Defaults to DefaultNameHardLimit;
+	// negative disables the layer.
+	NameHardLimit int
+	// NameWindowSize is the size of the sliding window tracking tool names,
+	// in *calls* (not call sets). Must be at least NameHardLimit or the limit
+	// is unreachable; normalize raises it. Defaults to DefaultNameWindowSize.
+	NameWindowSize int
 	// MaxTrackedScopes caps how many run scopes keep state at once (LRU
 	// eviction). Defaults to DefaultMaxTracked.
 	MaxTrackedScopes int
@@ -130,10 +169,12 @@ type Config = TypedConfig[*schema.Message]
 // scopeState is the per-run detection state (DeerFlow's
 // _history/_warned/_pending_warnings/_stop_reason for one (thread, run)).
 type scopeState struct {
-	hashes  []string            // sliding window of call-set hashes (newest last)
-	warned  map[string]struct{} // hashes already warned; pruned when out of window
-	pending []string            // warnings to inject at the next model call
-	capped  bool                // set when the hard stop fired this run
+	hashes     []string            // sliding window of call-set hashes (newest last)
+	warned     map[string]struct{} // hashes already warned; pruned when out of window
+	pending    []string            // warnings to inject at the next model call
+	capped     bool                // set when the hard stop fired this run
+	names      []string            // sliding window of tool names, one entry per call
+	nameWarned map[string]struct{} // tool names already warned; pruned when out of window
 }
 
 // TypedMiddleware detects and breaks repetitive tool call loops, generic over
@@ -146,7 +187,7 @@ type TypedMiddleware[M adk.MessageType] struct {
 
 	mu      sync.Mutex
 	scopes  map[string]*scopeState
-	order   []string          // LRU touch order of scope IDs
+	order   []string // LRU touch order of scope IDs
 	maxKeys int
 	ignored map[string]struct{} // IgnoreTools as a set (nil when unset)
 }
@@ -180,6 +221,25 @@ func (m *TypedMiddleware[M]) normalize() {
 	}
 	if m.cfg.WindowSize <= 0 {
 		m.cfg.WindowSize = DefaultWindowSize
+	}
+	// Frequency layer: negative disables it, zero means "use the default".
+	if m.cfg.NameWarnThreshold == 0 {
+		m.cfg.NameWarnThreshold = DefaultNameWarnThreshold
+	}
+	if m.cfg.NameHardLimit == 0 {
+		m.cfg.NameHardLimit = DefaultNameHardLimit
+	}
+	if m.cfg.NameWindowSize <= 0 {
+		m.cfg.NameWindowSize = DefaultNameWindowSize
+	}
+	if m.cfg.NameWarnThreshold > 0 && m.cfg.NameHardLimit <= m.cfg.NameWarnThreshold {
+		m.cfg.NameHardLimit = m.cfg.NameWarnThreshold + 1
+	}
+	// A window smaller than the hard limit can never reach it — the count
+	// would be capped by the window itself and the layer would silently never
+	// fire. Raise it so "enabled" actually means enabled.
+	if m.cfg.NameWarnThreshold > 0 && m.cfg.NameWindowSize < m.cfg.NameHardLimit {
+		m.cfg.NameWindowSize = m.cfg.NameHardLimit
 	}
 	if m.cfg.MaxTrackedScopes <= 0 {
 		m.cfg.MaxTrackedScopes = DefaultMaxTracked
@@ -353,19 +413,24 @@ func (m *TypedMiddleware[M]) afterModelMsg(ctx context.Context, state *adk.Typed
 	}
 
 	id, _ := ctx.Value(scopeCtxKey{}).(string)
-	hash := hashToolCalls(infos)
 
-	decision := m.track(id, hash)
+	decision := m.track(id, infos)
 	switch decision {
-	case trackNone:
+	case trackNone, trackWarn:
 		return ctx, state, nil
-	case trackWarn:
-		return ctx, state, nil
-	default: // trackHardStop
+	default: // trackHardStop / trackHardStopByName
 		after := *state
-		after.Messages = stripMsgToolCalls(msgs, forcedStopMessage)
+		after.Messages = stripMsgToolCalls(msgs, hardStopNotice(decision))
 		return ctx, &after, nil
 	}
+}
+
+// hardStopNotice picks the model-facing text for a hard stop.
+func hardStopNotice(d trackDecision) string {
+	if d == trackHardStopByName {
+		return nameForcedStopMessage
+	}
+	return forcedStopMessage
 }
 
 func stripMsgToolCalls(msgs []*schema.Message, notice string) []*schema.Message {
@@ -405,15 +470,14 @@ func (m *TypedMiddleware[M]) afterModelAgentic(ctx context.Context, state *adk.T
 	}
 
 	id, _ := ctx.Value(scopeCtxKey{}).(string)
-	hash := hashToolCalls(infos)
 
-	decision := m.track(id, hash)
+	decision := m.track(id, infos)
 	switch decision {
 	case trackNone, trackWarn:
 		return ctx, state, nil
-	default: // trackHardStop
+	default: // trackHardStop / trackHardStopByName
 		after := *state
-		after.Messages = stripAgenticToolCalls(msgs, forcedStopMessage)
+		after.Messages = stripAgenticToolCalls(msgs, hardStopNotice(decision))
 		return ctx, &after, nil
 	}
 }
@@ -444,6 +508,10 @@ const (
 	trackNone trackDecision = iota
 	trackWarn
 	trackHardStop
+	// trackHardStopByName is a hard stop from the per-tool-name layer. It
+	// carries its own notice text so the model is told the right reason
+	// (same tool many times) instead of "identical calls".
+	trackHardStopByName
 )
 
 type toolCallInfo struct {
@@ -451,12 +519,38 @@ type toolCallInfo struct {
 	args string
 }
 
-// track appends hash to the scope's window and returns the decision.
-func (m *TypedMiddleware[M]) track(scopeID, hash string) trackDecision {
+// track records one call set and returns the combined decision of both
+// detection layers. A hard stop from either layer wins; a warning from either
+// is queued. The call-set hash layer catches byte-identical repeats, the
+// frequency layer catches the same tool re-invoked with drifting arguments.
+func (m *TypedMiddleware[M]) track(scopeID string, infos []toolCallInfo) trackDecision {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	s := m.getScopeLocked(scopeID)
 
+	// Layer 1: identical call sets.
+	if m.trackCallSetLocked(s, hashToolCalls(infos)) == trackHardStop {
+		return trackHardStop
+	}
+
+	// Layer 2: same tool name, any arguments.
+	if d := m.trackToolNamesLocked(s, infos); d == trackHardStopByName {
+		return d
+	}
+
+	// Neither hard-stopped. If either layer queued a warning this call, the
+	// caller's only observable difference is "warn" vs "none" — and both
+	// layers queue into the same pending list, so report warn when any
+	// warning is now pending.
+	if len(s.pending) > 0 {
+		return trackWarn
+	}
+	return trackNone
+}
+
+// trackCallSetLocked is the original identical-call-set detector.
+// Must hold m.mu.
+func (m *TypedMiddleware[M]) trackCallSetLocked(s *scopeState, hash string) trackDecision {
 	s.hashes = append(s.hashes, hash)
 	if len(s.hashes) > m.cfg.WindowSize {
 		s.hashes = s.hashes[len(s.hashes)-m.cfg.WindowSize:]
@@ -491,13 +585,74 @@ func (m *TypedMiddleware[M]) track(scopeID, hash string) trackDecision {
 			return trackWarn // already warned once for this loop; stay silent
 		}
 		s.warned[hash] = struct{}{}
-		warning := warningMessage
-		if len(s.pending) < maxPendingWarningsPerRun && !containsStr(s.pending, warning) {
-			s.pending = append(s.pending, warning)
-		}
+		m.queueWarningLocked(s, warningMessage)
 		return trackWarn
 	}
 	return trackNone
+}
+
+// trackToolNamesLocked counts per-tool-name occurrences across the name
+// window, one window entry per call (not per call set). Ignored tools were
+// already dropped by significant(), so write_todos can never trip this.
+// Must hold m.mu.
+func (m *TypedMiddleware[M]) trackToolNamesLocked(s *scopeState, infos []toolCallInfo) trackDecision {
+	if m.cfg.NameWarnThreshold < 0 {
+		return trackNone // layer disabled
+	}
+
+	worst := trackNone
+	for _, info := range infos {
+		if info.name == "" {
+			continue
+		}
+		s.names = append(s.names, info.name)
+		if len(s.names) > m.cfg.NameWindowSize {
+			s.names = s.names[len(s.names)-m.cfg.NameWindowSize:]
+		}
+		// Prune per-name warnings that left the window so a long run that
+		// briefly spikes one tool can warn again later.
+		if len(s.nameWarned) > 0 {
+			live := make(map[string]struct{}, len(s.names))
+			for _, n := range s.names {
+				live[n] = struct{}{}
+			}
+			for n := range s.nameWarned {
+				if _, ok := live[n]; !ok {
+					delete(s.nameWarned, n)
+				}
+			}
+		}
+
+		count := 0
+		for _, n := range s.names {
+			if n == info.name {
+				count++
+			}
+		}
+
+		if count >= m.cfg.NameHardLimit {
+			s.capped = true
+			return trackHardStopByName
+		}
+		if count >= m.cfg.NameWarnThreshold {
+			if _, dup := s.nameWarned[info.name]; !dup {
+				s.nameWarned[info.name] = struct{}{}
+				m.queueWarningLocked(s, nameWarningMessage)
+			}
+			if worst == trackNone {
+				worst = trackWarn
+			}
+		}
+	}
+	return worst
+}
+
+// queueWarningLocked appends a wrap-up warning, de-duplicated and capped.
+// Must hold m.mu.
+func (m *TypedMiddleware[M]) queueWarningLocked(s *scopeState, warning string) {
+	if len(s.pending) < maxPendingWarningsPerRun && !containsStr(s.pending, warning) {
+		s.pending = append(s.pending, warning)
+	}
 }
 
 // getScopeLocked creates or touches the scope entry with LRU eviction.
@@ -507,7 +662,7 @@ func (m *TypedMiddleware[M]) getScopeLocked(scopeID string) *scopeState {
 		m.touchKey(scopeID)
 		return s
 	}
-	s := &scopeState{warned: map[string]struct{}{}}
+	s := &scopeState{warned: map[string]struct{}{}, nameWarned: map[string]struct{}{}}
 	m.scopes[scopeID] = s
 	m.order = append(m.order, scopeID)
 	for len(m.order) > m.maxKeys {
