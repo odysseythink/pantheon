@@ -50,6 +50,10 @@ func toAnthropicContent(parts []core.ContentParter) ([]Content, error) {
 		case core.ToolResultPart:
 			resultContent := []Content{{Type: "text", Text: contentToString(p.Content)}}
 			out = append(out, Content{Type: "tool_result", ToolUseID: p.ToolCallID, Content: resultContent, IsError: p.IsError})
+		case core.ReasoningPart:
+			// 思考不回放：Anthropic 的 thinking block 需要原始签名，历史里
+			// 只有文本时无法构成合法块。对话历史里的推理保留在本地（UI/审计），
+			// 请求侧丢弃。
 		default:
 			return nil, fmt.Errorf("unsupported content part: %T", part)
 		}

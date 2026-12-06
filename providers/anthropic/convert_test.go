@@ -37,3 +37,19 @@ func TestToAnthropicTools_WithProviderOptions(t *testing.T) {
 		t.Errorf("cache_control.type = %v, want ephemeral", ccMap["type"])
 	}
 }
+
+func TestToAnthropicMessagesDropsReasoning(t *testing.T) {
+	msgs, err := ToAnthropicMessages([]core.Message{{
+		Role: core.MESSAGE_ROLE_ASSISTANT,
+		Content: []core.ContentParter{
+			core.ReasoningPart{Text: "想一下"},
+			core.TextPart{Text: "稍等"},
+		},
+	}})
+	if err != nil {
+		t.Fatalf("ToAnthropicMessages: %v", err)
+	}
+	if len(msgs) != 1 || len(msgs[0].Content) != 1 || msgs[0].Content[0].Text != "稍等" {
+		t.Fatalf("reasoning must be dropped, got %+v", msgs)
+	}
+}

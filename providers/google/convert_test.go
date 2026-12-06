@@ -19,3 +19,16 @@ func TestToGeminiTools_WithProviderOptions(t *testing.T) {
 		t.Fatalf("expected 1 tool, got %d", len(out))
 	}
 }
+
+func TestToGeminiContentsDropsReasoning(t *testing.T) {
+	parts, err := toGeminiParts([]core.ContentParter{
+		core.ReasoningPart{Text: "想一下"},
+		core.TextPart{Text: "稍等"},
+	})
+	if err != nil {
+		t.Fatalf("toGeminiParts: %v", err)
+	}
+	if len(parts) != 1 || parts[0].Text != "稍等" {
+		t.Fatalf("reasoning must be dropped, got %+v", parts)
+	}
+}

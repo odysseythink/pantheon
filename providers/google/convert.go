@@ -70,6 +70,8 @@ func toGeminiParts(parts []core.ContentParter) ([]Part, error) {
 				Name:     p.Name,
 				Response: map[string]interface{}{"result": contentToString(p.Content)},
 			}})
+		case core.ReasoningPart:
+			// 思考不回放（与 anthropic provider 同口径：请求侧丢弃，历史保留）。
 		default:
 			return nil, fmt.Errorf("google: unsupported content part: %T", part)
 		}
