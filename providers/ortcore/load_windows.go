@@ -1,6 +1,6 @@
 //go:build windows
 
-package localonnx
+package ortcore
 
 import (
 	"fmt"
@@ -8,9 +8,9 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-// ortDlopen loads the ONNX Runtime shared library on Windows and returns a
+// dlopen loads the ONNX Runtime shared library on Windows and returns a
 // symbol resolver (purego's Dlopen is unix-only; see its docs).
-func ortDlopen(path string) (func(name string) uintptr, error) {
+func dlopen(path string) (func(name string) uintptr, error) {
 	dll := windows.NewLazySystemDLL(path)
 	if err := dll.Load(); err != nil {
 		return nil, fmt.Errorf("LoadLibrary %s: %w", path, err)

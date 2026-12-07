@@ -1,6 +1,6 @@
 //go:build !windows
 
-package localonnx
+package ortcore
 
 import (
 	"fmt"
@@ -8,9 +8,9 @@ import (
 	"github.com/ebitengine/purego"
 )
 
-// ortDlopen loads the ONNX Runtime shared library on unix-like platforms and
+// dlopen loads the ONNX Runtime shared library on unix-like platforms and
 // returns a symbol resolver.
-func ortDlopen(path string) (func(name string) uintptr, error) {
+func dlopen(path string) (func(name string) uintptr, error) {
 	handle, err := purego.Dlopen(path, purego.RTLD_NOW)
 	if err != nil {
 		return nil, fmt.Errorf("dlopen %s: %w", path, err)
