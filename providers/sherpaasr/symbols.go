@@ -1,6 +1,7 @@
 package sherpaasr
 
 import (
+	"fmt"
 	"unsafe"
 
 	"github.com/ebitengine/purego"
@@ -19,7 +20,7 @@ type symbolTable struct {
 func loadSymbols(path string) (symbolTable, error) {
 	open := dlopen(path)
 	if open == nil {
-		return symbolTable{}, ErrConfigLayoutPending
+		return symbolTable{}, fmt.Errorf("sherpaasr: dlopen failed: %s", path)
 	}
 	return symbolTable{syms: open, cache: map[string]uintptr{}}, nil
 }
