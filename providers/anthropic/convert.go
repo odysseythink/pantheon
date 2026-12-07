@@ -48,8 +48,7 @@ func toAnthropicContent(parts []core.ContentParter) ([]Content, error) {
 			}
 			out = append(out, Content{Type: "tool_use", ID: p.ID, Name: p.Name, Input: input})
 		case core.ToolResultPart:
-			resultContent := []Content{{Type: "text", Text: contentToString(p.Content)}}
-			out = append(out, Content{Type: "tool_result", ToolUseID: p.ToolCallID, Content: resultContent, IsError: p.IsError})
+			out = append(out, Content{Type: "tool_result", ToolUseID: p.ToolCallID, Content: toolResultContent(p.Content), IsError: p.IsError})
 		case core.ReasoningPart:
 			// 思考不回放：Anthropic 的 thinking block 需要原始签名，历史里
 			// 只有文本时无法构成合法块。对话历史里的推理保留在本地（UI/审计），
@@ -59,6 +58,36 @@ func toAnthropicContent(parts []core.ContentParter) ([]Content, error) {
 		}
 	}
 	return out, nil
+}
+
+// toolResultContent 把工具结果的文本与图片拆成 Anthropic 的 content 列表。
+// tool_result 原生允许 image 块（面板/浏览器截图靠它让模型真的看见页面）。
+// 只有 URL 没有字节的图片没法发（Anthropic 不收外链），降级成一行说明，不要
+// 静默丢掉——否则模型会以为截图是空的。
+func toolResultContent(parts []core.ContentParter) []Content {
+	out := make([]Content, 0, len(parts)+1)
+	for _, part := range parts {
+		switch p := part.(type) {
+		case core.TextPart:
+			out = append(out, Content{Type: "text", Text: p.Text})
+		case core.ToolResultErrorPart:
+			out = append(out, Content{Type: "text", Text: p.Error})
+		case core.ImagePart:
+			if len(p.Data) > 0 {
+				out = append(out, Content{Type: "image", Source: &ImageSource{
+					Type:      "base64",
+					MediaType: p.MIMEType,
+					Data:      base64.StdEncoding.EncodeToString(p.Data),
+				}})
+				continue
+			}
+			out = append(out, Content{Type: "text", Text: "An image was returned but only as a URL, which this provider cannot fetch."})
+		}
+	}
+	if len(out) == 0 {
+		out = append(out, Content{Type: "text", Text: contentToString(parts)})
+	}
+	return out
 }
 
 func contentToString(parts []core.ContentParter) string {

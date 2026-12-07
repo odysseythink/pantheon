@@ -91,3 +91,61 @@ func TestToOpenAIMessages_InlineImageWireFormat(t *testing.T) {
 		t.Fatalf("request body has no inline data uri: %s", body)
 	}
 }
+
+// TestToOpenAIMessages_ToolResultImageBecomesUserMessage 锁住工具结果图片的
+// 交付方式：OpenAI 的 tool 消息只能带文本，图片必须紧跟一条 user 消息，
+// 否则模型看不到截图（面板/浏览器截图就是为看而截的）。
+func TestToOpenAIMessages_ToolResultImageBecomesUserMessage(t *testing.T) {
+	msgs := []core.Message{
+		{Role: core.MESSAGE_ROLE_ASSISTANT, Content: []core.ContentParter{
+			core.ToolCallPart{ID: "call-1", Name: "panel_screenshot", Arguments: "{}"},
+		}},
+		{Role: core.MESSAGE_ROLE_TOOL, ToolCallID: "call-1", Name: "panel_screenshot", Content: []core.ContentParter{
+			core.ToolResultPart{ToolCallID: "call-1", Name: "panel_screenshot", Content: []core.ContentParter{
+				core.TextPart{Text: `{"panel":"main"}`},
+				core.ImagePart{Data: []byte("\x89PNG\r\n\x1a\nfake-png-payload"), MIMEType: "image/png"},
+			}},
+		}},
+		{Role: core.MESSAGE_ROLE_ASSISTANT, Content: []core.ContentParter{core.TextPart{Text: "done"}}},
+	}
+
+	out, err := ToOpenAIMessages(msgs, "")
+	if err != nil {
+		t.Fatalf("ToOpenAIMessages() error = %v", err)
+	}
+	if len(out) != 4 {
+		t.Fatalf("messages = %d, want 4 (tool + follow-up user)", len(out))
+	}
+	if out[1].Role != "tool" {
+		t.Fatalf("messages[1] role = %q, want tool", out[1].Role)
+	}
+	if out[2].Role != "user" {
+		t.Fatalf("messages[2] role = %q, want user carrying the image", out[2].Role)
+	}
+	raw, err := json.Marshal(out[2])
+	if err != nil {
+		t.Fatalf("json.Marshal() error = %v", err)
+	}
+	if !strings.Contains(string(raw), `"url":"data:image/png;base64,`) {
+		t.Fatalf("follow-up user message has no inline image: %s", raw)
+	}
+	if out[3].Role != "assistant" {
+		t.Fatalf("messages[3] role = %q, want assistant", out[3].Role)
+	}
+}
+
+// 纯文本工具结果不该多出一条 user 消息：形状要与之前完全一致。
+func TestToOpenAIMessages_TextToolResultKeepsShape(t *testing.T) {
+	msgs := []core.Message{
+		{Role: core.MESSAGE_ROLE_TOOL, ToolCallID: "call-1", Name: "read", Content: []core.ContentParter{
+			core.ToolResultPart{ToolCallID: "call-1", Name: "read", Content: []core.ContentParter{core.TextPart{Text: "file body"}}},
+		}},
+	}
+	out, err := ToOpenAIMessages(msgs, "")
+	if err != nil {
+		t.Fatalf("ToOpenAIMessages() error = %v", err)
+	}
+	if len(out) != 1 || out[0].Role != "tool" {
+		t.Fatalf("messages = %#v, want a single tool message", out)
+	}
+}

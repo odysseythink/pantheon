@@ -14,6 +14,18 @@ func ToOpenAIMessages(msgs []core.Message, systemPrompt string) ([]Message, erro
 	if systemPrompt != "" {
 		out = append(out, Message{Role: "system", Content: systemPrompt})
 	}
+	// OpenAI 的 tool 消息只能带文本：工具结果里的图片（面板、浏览器截图）
+	// 在一段连续的 tool 消息之后补一条 user 消息交付，模型才看得见画面。
+	// 只有真的带图片时才多这一条，纯文本会话的形状不变。
+	var pendingImages []ContentParter
+	flushImages := func() {
+		if len(pendingImages) == 0 {
+			return
+		}
+		parts := append([]ContentParter{{Type: "text", Text: "Images returned by the tools above."}}, pendingImages...)
+		pendingImages = nil
+		out = append(out, Message{Role: "user", Content: parts})
+	}
 	for i, m := range msgs {
 		// RoleTool 消息中包含多个 ToolResultPart 时，拆分成多条 tool 消息
 		if m.Role == core.MESSAGE_ROLE_TOOL {
@@ -24,10 +36,12 @@ func ToOpenAIMessages(msgs []core.Message, systemPrompt string) ([]Message, erro
 						ToolCallID: tr.ToolCallID,
 						Content:    contentToString(tr.Content),
 					})
+					pendingImages = append(pendingImages, toolResultImages(tr.Content)...)
 				}
 			}
 			continue
 		}
+		flushImages()
 		om, err := toOpenAIMessage(m)
 		if err != nil {
 			if core.VerboseHTTP() {
@@ -44,7 +58,32 @@ func ToOpenAIMessages(msgs []core.Message, systemPrompt string) ([]Message, erro
 		}
 		out = append(out, om)
 	}
+	flushImages()
 	return out, nil
+}
+
+// toolResultImages 取工具结果里的图片，转成 user 消息能用的 image_url 分片。
+// 只有 URL 的图片保持原样（OpenAI 可以拉外链）；既无字节又无地址的丢掉。
+func toolResultImages(parts []core.ContentParter) []ContentParter {
+	var out []ContentParter
+	for _, part := range parts {
+		image, ok := part.(core.ImagePart)
+		if !ok {
+			continue
+		}
+		url, ok := image.ResolveURL()
+		if !ok {
+			continue
+		}
+		out = append(out, ContentParter{
+			Type: "image_url",
+			ImageURL: &struct {
+				URL    string `json:"url"`
+				Detail string `json:"detail,omitempty"`
+			}{URL: url, Detail: image.Detail},
+		})
+	}
+	return out
 }
 
 func toOpenAIMessage(m core.Message) (Message, error) {
