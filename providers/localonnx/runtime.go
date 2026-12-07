@@ -3,6 +3,7 @@ package localonnx
 import (
 	"errors"
 	"fmt"
+	ortcore "github.com/odysseythink/pantheon/providers/ortcore"
 	"math"
 	"os"
 	"path/filepath"
@@ -49,8 +50,7 @@ func ensureRuntime(root string) error {
 		return fmt.Errorf("onnxruntime library not found at %s (download any model from the local models panel to fetch it)", lib)
 	}
 	initOnce.Do(func() {
-		ortLibPath = lib
-		initErr = ortInitialize(lib)
+		initErr = ortcore.Initialize(lib)
 	})
 	if initErr != nil {
 		return fmt.Errorf("initialize onnxruntime: %w", initErr)
@@ -63,7 +63,7 @@ type sessionBundle struct {
 	mu      sync.Mutex
 	model   Model
 	onnx    []byte
-	session *ortSession
+	session *ortcore.Session
 	inputs  []string
 	outputs []string
 	tok     *Tokenizer
@@ -164,7 +164,7 @@ func getSession(root string, m Model) (*sessionBundle, error) {
 	if err != nil {
 		return nil, fmt.Errorf("inspect %s: %w", onnxPath, err)
 	}
-	session, err := ortCreateSession(model)
+	session, err := ortcore.NewSession(model)
 	if err != nil {
 		return nil, err
 	}
@@ -244,24 +244,24 @@ func (s *sessionBundle) embedOne(text string) ([]float32, error) {
 	}
 	shape := []int64{1, int64(seq)}
 
-	inputs := make([]ortTensor, 0, len(s.inputs))
+	inputs := make([]ortcore.Tensor, 0, len(s.inputs))
 	for _, name := range s.inputs {
 		switch name {
 		case "input_ids":
-			t, err := ortMakeTensor(unsafe.Pointer(unsafe.SliceData(idData)), len(idData)*8, ortTypeInt64, shape)
+			t, err := ortcore.MakeTensor(unsafe.Pointer(unsafe.SliceData(idData)), len(idData)*8, ortcore.TypeInt64, shape)
 			if err != nil {
 				return nil, err
 			}
 			inputs = append(inputs, t)
 		case "attention_mask":
-			t, err := ortMakeTensor(unsafe.Pointer(unsafe.SliceData(maskData)), len(maskData)*8, ortTypeInt64, shape)
+			t, err := ortcore.MakeTensor(unsafe.Pointer(unsafe.SliceData(maskData)), len(maskData)*8, ortcore.TypeInt64, shape)
 			if err != nil {
 				return nil, err
 			}
 			inputs = append(inputs, t)
 		case "token_type_ids":
 			zeros := make([]int64, seq)
-			t, err := ortMakeTensor(unsafe.Pointer(unsafe.SliceData(zeros)), len(zeros)*8, ortTypeInt64, shape)
+			t, err := ortcore.MakeTensor(unsafe.Pointer(unsafe.SliceData(zeros)), len(zeros)*8, ortcore.TypeInt64, shape)
 			if err != nil {
 				return nil, err
 			}
@@ -271,7 +271,7 @@ func (s *sessionBundle) embedOne(text string) ([]float32, error) {
 			for i := range pos {
 				pos[i] = int64(i)
 			}
-			t, err := ortMakeTensor(unsafe.Pointer(unsafe.SliceData(pos)), len(pos)*8, ortTypeInt64, shape)
+			t, err := ortcore.MakeTensor(unsafe.Pointer(unsafe.SliceData(pos)), len(pos)*8, ortcore.TypeInt64, shape)
 			if err != nil {
 				return nil, err
 			}
@@ -284,7 +284,7 @@ func (s *sessionBundle) embedOne(text string) ([]float32, error) {
 	runtime.KeepAlive(maskData)
 	defer func() {
 		for _, t := range inputs {
-			t.release()
+			t.Release()
 		}
 	}()
 
@@ -293,13 +293,13 @@ func (s *sessionBundle) embedOne(text string) ([]float32, error) {
 		dim = int64(defaultEmbeddingDim)
 	}
 	run := func(outShape []int64, outData []float32) error {
-		outT, err := ortMakeTensor(unsafe.Pointer(unsafe.SliceData(outData)), len(outData)*4, ortTypeFloat32, outShape)
+		outT, err := ortcore.MakeTensor(unsafe.Pointer(unsafe.SliceData(outData)), len(outData)*4, ortcore.TypeFloat32, outShape)
 		if err != nil {
 			return err
 		}
-		defer outT.release()
-		outVals := []unsafe.Pointer{outT.ptr}
-		return ortRun(s.session, s.inputs, s.outputs, inputs, outVals)
+		defer outT.Release()
+		outVals := []unsafe.Pointer{outT.Ptr()}
+		return ortcore.Run(s.session, s.inputs, s.outputs, inputs, outVals)
 	}
 
 	outShape := []int64{1, int64(seq), dim}

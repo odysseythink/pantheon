@@ -1,19 +1,18 @@
-package localonnx
-
-// Minimal CGO-free binding to the ONNX Runtime C API.
+// Package ortcore is a CGO-free binding to the ONNX Runtime C API.
 //
-// The official Go wrapper (yalue/onnxruntime_go) requires cgo, which the
-// odybox build forbids (modernc.org/sqlite, cross-platform -trimpath
-// builds). This file instead resolves the OrtApi function table by offset —
-// generated from the onnxruntime v1.22.0 onnxruntime_c_api.h — and invokes
-// the pointers through purego's cross-platform SyscallN. The C API is
-// append-only: a runtime newer than v1.22.0 keeps every offset below valid.
-// All ORT C entry points take scalars and pointers only, which keeps the
-// purego call surface safe on every platform.
+// The official Go wrapper (yalue/onnxruntime_go) requires cgo, which breaks
+// cross-platform -trimpath builds. This package instead resolves the OrtApi
+// function table by offset — generated from the onnxruntime v1.22.0
+// onnxruntime_c_api.h — and invokes the pointers through purego's
+// cross-platform SyscallN. The C API is append-only: a runtime newer than
+// v1.22.0 keeps every offset below valid. All ORT C entry points take scalars
+// and pointers only, which keeps the purego call surface safe on every
+// platform.
 //
-// C-owned pointers are held in unsafe.Pointer values throughout; the only
-// uintptr→pointer reinterpretation is funneled through cPtrOf (reading a C
-// result out of a uintptr), which `go vet` accepts.
+// Consumers (localonnx embeddings, localocr, future local inference modules)
+// Initialize(libPath) once, then NewSession(model) per model file and Run per
+// inference. The OrtEnv, memory info and library path are process-global.
+package ortcore
 
 import (
 	"errors"
@@ -29,10 +28,13 @@ import (
 // version up to their own, so v17 works against anything >= 1.17.
 const ortAPIVersion = 17
 
+// Tensor element types (subset of ONNX_TENSOR_ELEMENT_DATA_TYPE).
 const (
-	ortTypeFloat32 = 1 // ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT
-	ortTypeInt64   = 7 // ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64 (9 is BOOL)
+	TypeFloat32 = 1
+	TypeInt64   = 7 // (9 is BOOL)
+)
 
+const (
 	ortDeviceAllocator = 1 // OrtAllocatorType
 	ortMemTypeDefault  = 0 // OrtMemType
 	ortLoggingError    = 3 // OrtLoggingLevel
@@ -66,8 +68,9 @@ const (
 	ortFnSessionGetInputNameOffset            = 36
 	ortFnSessionGetOutputCountOffset          = 31
 	ortFnSessionGetOutputNameOffset           = 37
-	ortFnCreateAllocatorOffset                = 131
-	ortFnAllocatorFreeOffset                  = 76
+	ortFnCreateAllocatorOffset               = 131
+	ortFnReleaseAllocatorOffset              = 132
+	ortFnAllocatorFreeOffset                 = 76
 )
 
 var (
@@ -78,10 +81,10 @@ var (
 	ortLibPath string
 )
 
-// cPtrOf reinterprets a C-returned uintptr as a pointer without tripping
+// PtrOf reinterprets a C-returned uintptr as a pointer without tripping
 // `go vet`'s unsafeptr check (the conversion goes through the variable's
 // memory, which is a legal pointer-to-pointer reinterpretation).
-func cPtrOf(r uintptr) unsafe.Pointer {
+func PtrOf(r uintptr) unsafe.Pointer {
 	return *(*unsafe.Pointer)(unsafe.Pointer(&r))
 }
 
@@ -122,21 +125,21 @@ func ortCheck(status uintptr) error {
 	if status == 0 {
 		return nil
 	}
-	msg := cString(cPtrOf(ortCall(ortFnAt(ortAPI, ortFnGetErrorMessageOffset), status)))
+	msg := cString(PtrOf(ortCall(ortFnAt(ortAPI, ortFnGetErrorMessageOffset), status)))
 	ortCall(ortFnAt(ortAPI, ortFnReleaseStatusOffset), status)
 	return fmt.Errorf("onnxruntime: %s", msg)
 }
 
-// ortInitialize loads the shared library and creates the global OrtEnv +
-// CPU memory info. Safe to call repeatedly; concurrent calls serialize.
-func ortInitialize(libPath string) error {
+// Initialize loads the shared library and creates the global OrtEnv + CPU
+// memory info. Safe to call repeatedly; concurrent calls serialize.
+func Initialize(libPath string) error {
 	ortMu.Lock()
 	defer ortMu.Unlock()
 	if ortAPI != nil {
 		return nil
 	}
 	ortLibPath = libPath
-	sym, err := ortDlopen(libPath)
+	sym, err := dlopen(libPath)
 	if err != nil {
 		return fmt.Errorf("load %s: %w", libPath, err)
 	}
@@ -148,46 +151,47 @@ func ortInitialize(libPath string) error {
 	if apiBase == 0 {
 		return errors.New("onnxruntime: OrtGetApiBase returned NULL")
 	}
-	ortAPI = cPtrOf(apiBase)
+	ortAPI = PtrOf(apiBase)
 	getAPI := ortFnAt(ortAPI, 0) // OrtApiBase.GetApi is the first member
 	api := ortCall(getAPI, uintptr(ortAPIVersion))
 	if api == 0 {
 		return fmt.Errorf("onnxruntime: runtime does not support C API v%d", ortAPIVersion)
 	}
-	ortAPI = cPtrOf(api)
+	ortAPI = PtrOf(api)
 
 	var env uintptr
-	logID := cBytes("odybox")
+	logID := cBytes("pantheon")
 	if err := ortCheck(ortCall(ortFnAt(ortAPI, ortFnCreateEnvOffset),
 		uintptr(ortLoggingError), uintptr(unsafe.Pointer(&logID[0])), uintptr(unsafe.Pointer(&env)))); err != nil {
 		return fmt.Errorf("create env: %w", err)
 	}
 	runtime.KeepAlive(logID)
-	ortEnv = cPtrOf(env)
+	ortEnv = PtrOf(env)
 
 	var memInfo uintptr
 	if err := ortCheck(ortCall(ortFnAt(ortAPI, ortFnCreateCpuMemoryInfoOffset),
 		uintptr(ortDeviceAllocator), uintptr(ortMemTypeDefault), uintptr(unsafe.Pointer(&memInfo)))); err != nil {
 		return fmt.Errorf("create memory info: %w", err)
 	}
-	ortMemInfo = cPtrOf(memInfo)
+	ortMemInfo = PtrOf(memInfo)
 	return nil
 }
 
-// ortSession wraps one loaded model.
-type ortSession struct {
+// session wraps one loaded model.
+type Session struct {
 	ptr       unsafe.Pointer
 	options   unsafe.Pointer
 	modelData []byte // must outlive the session (ORT may read the buffer lazily)
 }
 
-// ortCreateSession loads model bytes into a new session (2 intra-op threads).
-func ortCreateSession(model []byte) (*ortSession, error) {
-	if err := ortInitialize(ortLibPath); err != nil {
-		return nil, err
-	}
+// NewSession loads model bytes into a new session (2 intra-op threads).
+// Initialize must have succeeded (call it with the library path first).
+func NewSession(model []byte) (*Session, error) {
 	ortMu.Lock()
 	defer ortMu.Unlock()
+	if ortAPI == nil {
+		return nil, errors.New("ortcore: Initialize was not called")
+	}
 
 	var opts uintptr
 	if err := ortCheck(ortCall(ortFnAt(ortAPI, ortFnCreateSessionOptionsOffset),
@@ -204,41 +208,56 @@ func ortCreateSession(model []byte) (*ortSession, error) {
 		ortCall(ortFnAt(ortAPI, ortFnReleaseSessionOptionsOffset), opts)
 		return nil, fmt.Errorf("create session: %w", err)
 	}
-	return &ortSession{ptr: cPtrOf(session), options: cPtrOf(opts), modelData: model}, nil
+	return &Session{ptr: PtrOf(session), options: PtrOf(opts), modelData: model}, nil
 }
 
 // Destroy releases the session and its options.
-func (s *ortSession) Destroy() {
+func (s *Session) Destroy() {
 	ortMu.Lock()
 	defer ortMu.Unlock()
+	if s.ptr == nil {
+		return
+	}
 	ortCall(ortFnAt(ortAPI, ortFnReleaseSessionOptionsOffset), uintptr(s.options))
 	s.ptr, s.options = nil, nil
 }
 
-// ortTensor is an OrtValue backed by Go memory (inputs) or ORT memory
+// Tensor is an OrtValue backed by Go memory (inputs) or ORT memory
 // (outputs). KeepAlive the backing slices until after Run.
-type ortTensor struct{ ptr unsafe.Pointer }
+type Tensor struct{ ptr unsafe.Pointer }
 
-func (t ortTensor) release() { ortCall(ortFnAt(ortAPI, ortFnReleaseValueOffset), uintptr(t.ptr)) }
+// Release frees the underlying OrtValue.
+func (t Tensor) Release() {
+	if t.ptr == nil {
+		return
+	}
+	ortCall(ortFnAt(ortAPI, ortFnReleaseValueOffset), uintptr(t.ptr))
+}
 
-// ortMakeTensor wraps data as an ORT tensor of shape shape. dataLenBytes is
-// the payload size in bytes (the C API takes byte counts, not element
-// counts). The caller must runtime.KeepAlive(data) and shape until after Run.
-func ortMakeTensor(dataPtr unsafe.Pointer, dataLenBytes int, elemType int, shape []int64) (ortTensor, error) {
+// Ptr exposes the raw OrtValue pointer (for Run's outputs array).
+func (t Tensor) Ptr() unsafe.Pointer { return t.ptr }
+
+// MakeTensor wraps data as an ORT tensor of shape shape. dataLenBytes is the
+// payload size in bytes (the C API takes byte counts, not element counts).
+// The caller must runtime.KeepAlive(data) and shape until after Run.
+func MakeTensor(dataPtr unsafe.Pointer, dataLenBytes int, elemType int, shape []int64) (Tensor, error) {
+	if ortAPI == nil {
+		return Tensor{}, errors.New("ortcore: Initialize was not called")
+	}
 	var value uintptr
 	status := ortCall(ortFnAt(ortAPI, ortFnCreateTensorWithDataAsOrtValueOffset),
 		uintptr(ortMemInfo), uintptr(dataPtr), uintptr(dataLenBytes),
 		uintptr(unsafe.Pointer(unsafe.SliceData(shape))), uintptr(len(shape)),
 		uintptr(elemType), uintptr(unsafe.Pointer(&value)))
 	if err := ortCheck(status); err != nil {
-		return ortTensor{}, err
+		return Tensor{}, err
 	}
-	return ortTensor{ptr: cPtrOf(value)}, nil
+	return Tensor{ptr: PtrOf(value)}, nil
 }
 
-// ortRun executes the session. names are UTF-8; inputs must be kept alive by
+// Run executes the session. names are UTF-8; inputs must be kept alive by
 // the caller; missing output pointers are allocated by ORT.
-func ortRun(s *ortSession, inputNames, outputNames []string, inputs []ortTensor, outputs []unsafe.Pointer) error {
+func Run(s *Session, inputNames, outputNames []string, inputs []Tensor, outputs []unsafe.Pointer) error {
 	if len(inputs) != len(inputNames) || len(outputs) != len(outputNames) {
 		return errors.New("onnxruntime: input/output count mismatch")
 	}
@@ -277,20 +296,29 @@ func ortRun(s *ortSession, inputNames, outputNames []string, inputs []ortTensor,
 	runtime.KeepAlive(keep)
 	runtime.KeepAlive(keepOut)
 	runtime.KeepAlive(inVals)
-	return ortCheck(status)
+	if err := ortCheck(status); err != nil {
+		return err
+	}
+	// ORT allocates the output OrtValues and writes the pointers into our
+	// outVals array — copy them back so callers can read outputs[i].
+	for i := range outputs {
+		outputs[i] = PtrOf(outVals[i])
+	}
+	return nil
 }
 
-// ortTensorInfo describes an ORT tensor value.
-type ortTensorInfo struct {
+// TensorInfo describes an ORT tensor value.
+type TensorInfo struct {
 	ElemType int
 	Shape    []int64
 }
 
-func ortTensorInfoOf(value unsafe.Pointer) (ortTensorInfo, error) {
+// TensorInfoOf inspects an ORT tensor value.
+func TensorInfoOf(value unsafe.Pointer) (TensorInfo, error) {
 	var info uintptr
 	if err := ortCheck(ortCall(ortFnAt(ortAPI, ortFnGetTensorTypeAndShapeOffset),
 		uintptr(value), uintptr(unsafe.Pointer(&info)))); err != nil {
-		return ortTensorInfo{}, err
+		return TensorInfo{}, err
 	}
 	defer ortCall(ortFnAt(ortAPI, ortFnReleaseTensorTypeAndShapeInfoOffset), info)
 	var (
@@ -299,30 +327,80 @@ func ortTensorInfoOf(value unsafe.Pointer) (ortTensorInfo, error) {
 	)
 	if err := ortCheck(ortCall(ortFnAt(ortAPI, ortFnGetTensorElementTypeOffset),
 		info, uintptr(unsafe.Pointer(&elemType)))); err != nil {
-		return ortTensorInfo{}, err
+		return TensorInfo{}, err
 	}
 	if err := ortCheck(ortCall(ortFnAt(ortAPI, ortFnGetDimensionsCountOffset),
 		info, uintptr(unsafe.Pointer(&rank)))); err != nil {
-		return ortTensorInfo{}, err
+		return TensorInfo{}, err
 	}
 	shape := make([]int64, rank)
 	if rank > 0 {
 		if err := ortCheck(ortCall(ortFnAt(ortAPI, ortFnGetDimensionsOffset),
 			info, uintptr(unsafe.Pointer(unsafe.SliceData(shape))), rank)); err != nil {
-			return ortTensorInfo{}, err
+			return TensorInfo{}, err
 		}
 	}
-	return ortTensorInfo{ElemType: int(elemType), Shape: shape}, nil
+	return TensorInfo{ElemType: int(elemType), Shape: shape}, nil
 }
 
-// ortTensorData copies the tensor's float32 payload out of ORT memory.
-func ortTensorData(value unsafe.Pointer, elemCount int) ([]float32, error) {
+// TensorData copies the tensor's float32 payload out of ORT memory.
+func TensorData(value unsafe.Pointer, elemCount int) ([]float32, error) {
 	var dataPtr uintptr
 	if err := ortCheck(ortCall(ortFnAt(ortAPI, ortFnGetTensorMutableDataOffset),
 		uintptr(value), uintptr(unsafe.Pointer(&dataPtr)))); err != nil {
 		return nil, err
 	}
 	out := make([]float32, elemCount)
-	copy(out, unsafe.Slice((*float32)(cPtrOf(dataPtr)), elemCount))
+	copy(out, unsafe.Slice((*float32)(PtrOf(dataPtr)), elemCount))
 	return out, nil
+}
+
+// IONames returns the session's input and output tensor names in graph order.
+// The name strings come from a session-scoped allocator (CreateAllocator's
+// first parameter is the OrtSession, NOT the env — passing the env segfaults
+// inside ORT); every name is copied to Go memory and the allocator released
+// before returning.
+func IONames(s *Session) ([]string, []string, error) {
+	ortMu.Lock()
+	defer ortMu.Unlock()
+	if ortAPI == nil {
+		return nil, nil, errors.New("ortcore: Initialize was not called")
+	}
+	if s.ptr == nil {
+		return nil, nil, errors.New("ortcore: session destroyed")
+	}
+	sess := uintptr(s.ptr)
+	var alloc uintptr
+	if err := ortCheck(ortCall(ortFnAt(ortAPI, ortFnCreateAllocatorOffset), sess,
+		uintptr(ortMemInfo), uintptr(unsafe.Pointer(&alloc)))); err != nil {
+		return nil, nil, fmt.Errorf("create allocator: %w", err)
+	}
+	defer ortCall(ortFnAt(ortAPI, ortFnReleaseAllocatorOffset), alloc)
+	name := func(countOffset, nameOffset int) ([]string, error) {
+		var n uintptr
+		if err := ortCheck(ortCall(ortFnAt(ortAPI, countOffset), sess,
+			uintptr(unsafe.Pointer(&n)))); err != nil {
+			return nil, err
+		}
+		out := make([]string, n)
+		for i := uintptr(0); i < n; i++ {
+			var buf uintptr
+			if err := ortCheck(ortCall(ortFnAt(ortAPI, nameOffset), sess, i,
+				alloc, uintptr(unsafe.Pointer(&buf)))); err != nil {
+				return nil, err
+			}
+			out[i] = cString(PtrOf(buf))
+			ortCall(ortFnAt(ortAPI, ortFnAllocatorFreeOffset), alloc, buf)
+		}
+		return out, nil
+	}
+	in, err := name(ortFnSessionGetInputCountOffset, ortFnSessionGetInputNameOffset)
+	if err != nil {
+		return nil, nil, err
+	}
+	out, err := name(ortFnSessionGetOutputCountOffset, ortFnSessionGetOutputNameOffset)
+	if err != nil {
+		return nil, nil, err
+	}
+	return in, out, nil
 }
