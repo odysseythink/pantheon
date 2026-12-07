@@ -9,15 +9,15 @@ import (
 func TestLibNamePerPlatform(t *testing.T) {
 	switch runtime.GOOS {
 	case "windows":
-		if LibName() != "sherpa-onnx.dll" {
+		if LibName() != "sherpa-onnx-c-api.dll" {
 			t.Fatalf("got %s", LibName())
 		}
 	case "darwin":
-		if LibName() != "libsherpa-onnx.dylib" {
+		if LibName() != "libsherpa-onnx-c-api.dylib" {
 			t.Fatalf("got %s", LibName())
 		}
 	default:
-		if LibName() != "libsherpa-onnx.so" {
+		if LibName() != "libsherpa-onnx-c-api.so" {
 			t.Fatalf("got %s", LibName())
 		}
 	}

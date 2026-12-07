@@ -108,8 +108,9 @@ func TestDbnetPostProcess(t *testing.T) {
 		t.Fatalf("检测框数 = %d，期望 1", len(boxes))
 	}
 	got := boxes[0].Rect
-	if got.Min.X != 3 || got.Min.Y != 2 || got.Max.X != 7 || got.Max.Y != 6 {
-		t.Fatalf("包围盒 = %v，期望 (3,2)-(7,6)", got)
+	// unclip：4x4 核 area=16、perimeter=16 → offset = 16*2.0/16 = 2，向四周扩 2
+	if got.Min.X != 1 || got.Min.Y != 0 || got.Max.X != 9 || got.Max.Y != 8 {
+		t.Fatalf("包围盒 = %v，期望 unclip 后 (1,0)-(9,8)", got)
 	}
 	if boxes[0].Score != 1.0 {
 		t.Fatalf("分数 = %v", boxes[0].Score)

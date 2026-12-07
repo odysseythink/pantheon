@@ -5,6 +5,11 @@ import (
 	"fmt"
 	"image"
 	"math"
+
+	// stdlib decoders only, no extra dependencies; blank-imported to
+	// register their formats with image.Decode.
+	_ "image/jpeg"
+	_ "image/png"
 )
 
 // Plane is a channel-first image buffer (C,H,W) with float32 samples in

@@ -68,8 +68,9 @@ const (
 	ortFnSessionGetInputNameOffset            = 36
 	ortFnSessionGetOutputCountOffset          = 31
 	ortFnSessionGetOutputNameOffset           = 37
-	ortFnCreateAllocatorOffset                = 131
-	ortFnAllocatorFreeOffset                  = 76
+	ortFnCreateAllocatorOffset               = 131
+	ortFnReleaseAllocatorOffset              = 132
+	ortFnAllocatorFreeOffset                 = 76
 )
 
 var (
@@ -295,7 +296,15 @@ func Run(s *Session, inputNames, outputNames []string, inputs []Tensor, outputs 
 	runtime.KeepAlive(keep)
 	runtime.KeepAlive(keepOut)
 	runtime.KeepAlive(inVals)
-	return ortCheck(status)
+	if err := ortCheck(status); err != nil {
+		return err
+	}
+	// ORT allocates the output OrtValues and writes the pointers into our
+	// outVals array — copy them back so callers can read outputs[i].
+	for i := range outputs {
+		outputs[i] = PtrOf(outVals[i])
+	}
+	return nil
 }
 
 // TensorInfo describes an ORT tensor value.
@@ -344,4 +353,54 @@ func TensorData(value unsafe.Pointer, elemCount int) ([]float32, error) {
 	out := make([]float32, elemCount)
 	copy(out, unsafe.Slice((*float32)(PtrOf(dataPtr)), elemCount))
 	return out, nil
+}
+
+// IONames returns the session's input and output tensor names in graph order.
+// The name strings come from a session-scoped allocator (CreateAllocator's
+// first parameter is the OrtSession, NOT the env — passing the env segfaults
+// inside ORT); every name is copied to Go memory and the allocator released
+// before returning.
+func IONames(s *Session) ([]string, []string, error) {
+	ortMu.Lock()
+	defer ortMu.Unlock()
+	if ortAPI == nil {
+		return nil, nil, errors.New("ortcore: Initialize was not called")
+	}
+	if s.ptr == nil {
+		return nil, nil, errors.New("ortcore: session destroyed")
+	}
+	sess := uintptr(s.ptr)
+	var alloc uintptr
+	if err := ortCheck(ortCall(ortFnAt(ortAPI, ortFnCreateAllocatorOffset), sess,
+		uintptr(ortMemInfo), uintptr(unsafe.Pointer(&alloc)))); err != nil {
+		return nil, nil, fmt.Errorf("create allocator: %w", err)
+	}
+	defer ortCall(ortFnAt(ortAPI, ortFnReleaseAllocatorOffset), alloc)
+	name := func(countOffset, nameOffset int) ([]string, error) {
+		var n uintptr
+		if err := ortCheck(ortCall(ortFnAt(ortAPI, countOffset), sess,
+			uintptr(unsafe.Pointer(&n)))); err != nil {
+			return nil, err
+		}
+		out := make([]string, n)
+		for i := uintptr(0); i < n; i++ {
+			var buf uintptr
+			if err := ortCheck(ortCall(ortFnAt(ortAPI, nameOffset), sess, i,
+				alloc, uintptr(unsafe.Pointer(&buf)))); err != nil {
+				return nil, err
+			}
+			out[i] = cString(PtrOf(buf))
+			ortCall(ortFnAt(ortAPI, ortFnAllocatorFreeOffset), alloc, buf)
+		}
+		return out, nil
+	}
+	in, err := name(ortFnSessionGetInputCountOffset, ortFnSessionGetInputNameOffset)
+	if err != nil {
+		return nil, nil, err
+	}
+	out, err := name(ortFnSessionGetOutputCountOffset, ortFnSessionGetOutputNameOffset)
+	if err != nil {
+		return nil, nil, err
+	}
+	return in, out, nil
 }

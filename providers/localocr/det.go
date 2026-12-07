@@ -30,6 +30,9 @@ func dbnetPostProcess(prob []float32, w, h int, scale float64, thresh float32) [
 			if area < minDetArea {
 				continue
 			}
+			// unclip：DBNet 概率图是收缩后的文本核，必须按官方公式扩回
+			// 原文本区域（offset = area*ratio/perimeter），否则框截断字形。
+			box = unclipRect(box, area, unclipRatio, w, h)
 			// 过滤过小的伪影；映射回原图坐标
 			origX0 := int(float64(box.Min.X) / scale)
 			origY0 := int(float64(box.Min.Y) / scale)
@@ -46,9 +49,29 @@ func dbnetPostProcess(prob []float32, w, h int, scale float64, thresh float32) [
 }
 
 const (
-	minDetArea = 12 // det 图上的最小连通域面积（bin 像素）
-	minBoxSide = 3  // 原图坐标下的最小边长
+	minDetArea  = 12 // det 图上的最小连通域面积（bin 像素）
+	minBoxSide  = 3  // 原图坐标下的最小边长
+	unclipRatio = 2.0 // DBNet unclip 系数（PaddleOCR det 默认 1.5~2.0）
 )
+
+// unclipRect expands the flood-fill bounding box by the DBNet unclip offset
+// (area*ratio/perimeter), clamped to the prob-map bounds. This is the
+// rectilinear equivalent of the polygon Vatti-clipping offset.
+func unclipRect(box image.Rectangle, area int, ratio float64, w, h int) image.Rectangle {
+	perimeter := 2 * (box.Dx() + box.Dy())
+	if perimeter <= 0 || area <= 0 {
+		return box
+	}
+	off := int(float64(area)*ratio/float64(perimeter) + 0.5)
+	if off <= 0 {
+		return box
+	}
+	minX := max(box.Min.X-off, 0)
+	minY := max(box.Min.Y-off, 0)
+	maxX := min(box.Max.X+off, w)
+	maxY := min(box.Max.Y+off, h)
+	return image.Rect(minX, minY, maxX, maxY)
+}
 
 // floodFill 迭代式四邻域泛洪，返回包围盒与域内平均概率。
 func floodFill(bin []bool, visited []bool, w, h, sx, sy int, prob []float32) (image.Rectangle, float32, int) {

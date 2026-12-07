@@ -32,9 +32,11 @@ var (
 	hfOfficial = "https://huggingface.co"
 	hfMirror   = "https://hf-mirror.com"
 	// Python installs the ONNX Runtime as a pip wheel; the Go build fetches
-	// the official Microsoft release archive instead.
+	// the official Microsoft release archive instead. v1.22.0 matches the
+	// header the ortcore offsets were generated from (never shipped: an
+	// earlier draft pinned 1.30.0, a tag that does not exist).
 	runtimeReleaseBase = "https://github.com/microsoft/onnxruntime/releases/download"
-	runtimeORTVersion  = "1.30.0"
+	runtimeORTVersion  = "1.22.0"
 )
 
 const (

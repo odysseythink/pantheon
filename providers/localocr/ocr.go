@@ -26,10 +26,12 @@ const (
 
 // sessionBundle mirrors localonnx: one loaded model per catalog id.
 type sessionBundle struct {
-	mu      sync.Mutex
-	model   Model
-	onnx    []byte
-	session *ortcore.Session
+	mu       sync.Mutex
+	model    Model
+	onnx     []byte
+	session  *ortcore.Session
+	inNames  []string
+	outNames []string
 }
 
 var (
@@ -221,8 +223,9 @@ func runDet(s *sessionBundle, plane Plane) ([]float32, int, int, error) {
 	}
 }
 
-// runRec executes the CRNN/SVTR graph: input (1,H,W,3) NHWC fp32 → CTC
+// runRec executes the CRNN/SVTR graph: input (1,3,H,W) NCHW fp32 → CTC
 // logits (seq, classes)。输入按 PaddleOCR rec 惯例归一化到 [-1,1]。
+// （v4 ONNX 导出的输入轴序是 NCHW，与早期 RapidOCR NHWC 导出不同——e2e 验证。）
 func runRec(s *sessionBundle, charset *Charset, line Plane) (string, float32, error) {
 	hw := line.H * line.W
 	input := make([]float32, 3*hw)
@@ -232,21 +235,14 @@ func runRec(s *sessionBundle, charset *Charset, line Plane) (string, float32, er
 			input[base+i] = line.Data[base+i]*2 - 1
 		}
 	}
-	// NHWC 重排：(1,H,W,3)
-	nhwc := make([]float32, 3*hw)
-	for i := 0; i < hw; i++ {
-		nhwc[i*3+0] = input[0*hw+i]
-		nhwc[i*3+1] = input[1*hw+i]
-		nhwc[i*3+2] = input[2*hw+i]
-	}
-	shape := []int64{1, int64(line.H), int64(line.W), 3}
+	shape := []int64{1, 3, int64(line.H), int64(line.W)}
 
-	t, err := ortcore.MakeTensor(unsafe.Pointer(unsafe.SliceData(nhwc)), len(nhwc)*4, ortcore.TypeFloat32, shape)
+	t, err := ortcore.MakeTensor(unsafe.Pointer(unsafe.SliceData(input)), len(input)*4, ortcore.TypeFloat32, shape)
 	if err != nil {
 		return "", 0, err
 	}
 	defer t.Release()
-	runtime.KeepAlive(nhwc)
+	runtime.KeepAlive(input)
 
 	outputs := []unsafe.Pointer{nil}
 	inNames, outNames, err := graphIONames(s)
@@ -282,16 +278,23 @@ func runRec(s *sessionBundle, charset *Charset, line Plane) (string, float32, er
 	return res.Text, res.Score, nil
 }
 
-// graphIONames inspects input/output names (cached per session).
+// graphIONames inspects input/output names (cached per session). PP-OCR
+// graphs have exactly one input and one output; using runtime introspection
+// instead of hard-coded export names keeps us version-proof.
 func graphIONames(s *sessionBundle) ([]string, []string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	// v0：PP-OCR 导出的输入输出名固定为 x / sigmoid_0.tmp_0（det）与 softmax（rec）。
-	// 为稳妥，det/rec 各自使用内置约定名；将来如需通用化可在此解析 ONNX 图。
-	if s.model.Role == RoleDet {
-		return []string{"x"}, []string{"sigmoid_0.tmp_0"}, nil
+	if s.inNames == nil {
+		in, out, err := ortcore.IONames(s.session)
+		if err != nil {
+			return nil, nil, err
+		}
+		if len(in) != 1 || len(out) != 1 {
+			return nil, nil, fmt.Errorf("OCR %s 图形 IO 形状异常: %d 入 / %d 出", s.model.ID, len(in), len(out))
+		}
+		s.inNames, s.outNames = in, out
 	}
-	return []string{"x"}, []string{"softmax_11.tmp_0"}, nil
+	return s.inNames, s.outNames, nil
 }
 
 // unused: binary import reserved for future ONNX graph parsing (v1 removes

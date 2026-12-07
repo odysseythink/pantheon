@@ -14,9 +14,10 @@ type symbolTable struct {
 	cache map[string]uintptr
 }
 
-// loadSymbols opens the shared library (unix via purego.Dlopen, Windows via
-// LazyDLL — the loaders in providers/ortcore are ORT-specific but the sherpa
-// library ships under the same pattern, so this file is self-contained).
+// loadSymbols opens the shared library (unix via purego.Dlopen with ordered
+// sibling preloads, Windows via LoadLibraryExW's altered search path — both
+// so the C API library's libonnxruntime / libcargs dependencies resolve from
+// LibDir).
 func loadSymbols(path string) (symbolTable, error) {
 	open := dlopen(path)
 	if open == nil {

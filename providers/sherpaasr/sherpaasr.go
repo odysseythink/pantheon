@@ -38,15 +38,18 @@ import (
 // LibDir returns the cache root for the ASR library + models.
 func LibDir(root string) string { return filepath.Join(root, "asr") }
 
-// LibName is the platform-specific sherpa-onnx shared library name.
+// LibName is the platform-specific sherpa-onnx C API shared library name.
+// (The release archives split the C API into libsherpa-onnx-c-api.*, which
+// depends on libcargs.* and libonnxruntime.* in the same directory; the
+// loader preloads those in order before opening the C API library.)
 func LibName() string {
 	switch runtime.GOOS {
 	case "windows":
-		return "sherpa-onnx.dll"
+		return "sherpa-onnx-c-api.dll"
 	case "darwin":
-		return "libsherpa-onnx.dylib"
+		return "libsherpa-onnx-c-api.dylib"
 	default:
-		return "libsherpa-onnx.so"
+		return "libsherpa-onnx-c-api.so"
 	}
 }
 
