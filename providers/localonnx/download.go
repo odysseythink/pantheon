@@ -630,6 +630,13 @@ func extractRuntimeTarGz(r io.Reader, destDir string, count func(int64)) error {
 		if !strings.HasPrefix(base, "libonnxruntime") {
 			continue
 		}
+		// 严格过滤：macOS 包内 .dSYM bundle 的 DWARF 文件与真库同名
+		// （后写会覆盖真库），.yml/.pc 是附带产物 —— 全部排除，
+		// 只提取真实动态库本体。
+		if hdr.Typeflag != tar.TypeReg || strings.Contains(hdr.Name, ".dSYM") ||
+			strings.HasSuffix(base, ".yml") || strings.HasSuffix(base, ".pc") {
+			continue
+		}
 		data, err := io.ReadAll(tr)
 		if err != nil {
 			return err

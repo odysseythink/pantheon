@@ -172,7 +172,9 @@ func (s *StreamingRecognizer) Result() Result {
 
 // Reset clears the stream state after an endpoint (keeps the stream alive).
 func (s *StreamingRecognizer) Reset() {
-	callVoid(s.symbols.must("SherpaOnnxResetOnlineStream"), s.recognizer, s.stream)
+	// v1.10.30 导出符号为 SherpaOnnxOnlineStreamReset（旧名 SherpaOnnxResetOnlineStream
+	// 不存在，must() 会 panic）；C 签名双参 (recognizer, stream)，与 Decode 同形
+	callVoid(s.symbols.must("SherpaOnnxOnlineStreamReset"), s.recognizer, s.stream)
 }
 
 // Close destroys the stream and recognizer.
