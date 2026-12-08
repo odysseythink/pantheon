@@ -265,3 +265,34 @@ func TestBuiltinTemplatesExist(t *testing.T) {
 		}
 	}
 }
+
+// TestR2VTemplateUsesAutogrowDottedKeys locks the API shape for MiniMax H3
+// reference images. ComfyUI's COMFY_AUTOGROW_V3 input must be addressed with
+// flat dotted keys ("ref_images.ref_image_0"): bare "ref_image_0" makes the
+// node's execute() fail with "unexpected keyword argument", while a nested
+// dict is silently ignored and feeds no reference image to the model.
+func TestR2VTemplateUsesAutogrowDottedKeys(t *testing.T) {
+	text, err := (Templates{}).LoadVideoTemplate("minimax_h3", "r2v")
+	if err != nil {
+		t.Fatalf("load r2v template: %v", err)
+	}
+	workflow, err := RenderWorkflow(text, map[string]any{
+		"PROMPT": "test", "NEGATIVE": "", "WIDTH": 1344, "HEIGHT": 768,
+		"LENGTH": 124, "SEED": 1,
+		"REF_IMAGE_0": "a.png", "REF_IMAGE_1": "a.png", "REF_IMAGE_2": "a.png",
+	})
+	if err != nil {
+		t.Fatalf("render r2v template: %v", err)
+	}
+	node, ok := workflow["10"].(map[string]any)
+	if !ok {
+		t.Fatalf("node 10 missing: %v", workflow)
+	}
+	inputs, _ := node["inputs"].(map[string]any)
+	if _, ok := inputs["ref_images.ref_image_0"]; !ok {
+		t.Fatalf("missing dotted autogrow key ref_images.ref_image_0: %v", inputs)
+	}
+	if _, ok := inputs["ref_image_0"]; ok {
+		t.Fatalf("bare ref_image_0 must not be sent (unexpected keyword argument): %v", inputs)
+	}
+}
