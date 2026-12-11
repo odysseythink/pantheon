@@ -58,8 +58,9 @@ import (
 	zhipu "github.com/odysseythink/pantheon/providers/zhipu"
 )
 
-// builtin 是 provider id → 构造器的单一清单。
-var builtin = []Entry{
+// baseBuiltin 是手写的内置 provider；odyBox 的预设变体在 preset_entries.go，
+// 由 odyBox/backend/internal/api/provider_presets.json 生成。
+var baseBuiltin = []Entry{
 	{
 		ID: "anthropic",
 		New: func(ctx context.Context, apiKey, baseURL, modelID string) (core.LanguageModel, error) {
@@ -621,3 +622,6 @@ var builtin = []Entry{
 		},
 	},
 }
+
+// builtin 是 provider id → 构造器的单一清单；byID 在包初始化时从这里建索引。
+var builtin = append(baseBuiltin, presetBuiltinEntries()...)
