@@ -179,3 +179,38 @@ func TestGenerate_Error(t *testing.T) {
 }
 
 func ptr(s string) *string { return &s }
+
+// TestVersionedBaseUsesBareChatPath 钉版本段陷阱的修复：base URL 路径里已带
+// 版本段（厂商约定的 .../coding/v1、.../paas/v4 等）时，请求路径必须是
+// /chat/completions 而不是默认的 /v1/chat/completions——否则会拼出
+// .../v1/v1/chat/completions，上游 404 resource_not_found
+//（2026-12-15 api.kimi.com/coding 真机踩过）。
+func TestVersionedBaseUsesBareChatPath(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/coding/v1/chat/completions" {
+			t.Errorf("unexpected path: %s", r.URL.Path)
+		}
+		json.NewEncoder(w).Encode(openaicompat.ChatCompletionResponse{
+			Model: "kimi-for-coding",
+			Choices: []openaicompat.Choice{{
+				Message:      openaicompat.Message{Role: "assistant", Content: "Hi"},
+				FinishReason: ptr("stop"),
+			}},
+		})
+	}))
+	defer server.Close()
+
+	p, err := New("test-key", WithBaseURL(server.URL+"/coding/v1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	model, err := p.LanguageModel(context.Background(), "kimi-for-coding")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := model.Generate(context.Background(), &core.Request{
+		Messages: []core.Message{{Role: core.MESSAGE_ROLE_USER, Content: []core.ContentParter{core.TextPart{Text: "Hi"}}}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
