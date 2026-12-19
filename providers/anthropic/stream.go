@@ -38,6 +38,7 @@ func (c *Client) MessagesStream(ctx context.Context, model string, req *core.Req
 		if req.SystemPrompt != "" {
 			anthropicReq.System = req.SystemPrompt
 		}
+		applyRequestOptions(&anthropicReq, req.ProviderOptions)
 
 		url := c.BaseURL + "/v1/messages"
 		data, err := json.Marshal(anthropicReq)

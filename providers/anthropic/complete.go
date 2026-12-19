@@ -32,23 +32,7 @@ func (c *Client) Messages(ctx context.Context, model string, req *core.Request) 
 		anthropicReq.System = req.SystemPrompt
 	}
 
-	if opts, ok := req.ProviderOptions.Get("anthropic"); ok {
-		if ao, ok := opts.(*ProviderOptions); ok {
-			if ao.Thinking != nil {
-				anthropicReq.Thinking = &ThinkingConfig{
-					Type:         "enabled",
-					BudgetTokens: ao.Thinking.BudgetTokens,
-				}
-			}
-			if ao.Effort != nil {
-				anthropicReq.Thinking = nil // effort and thinking are mutually exclusive in some contexts
-				// TODO: map effort to output_config if Anthropic API supports it
-			}
-			if ao.DisableParallelToolUse != nil && *ao.DisableParallelToolUse {
-				anthropicReq.ToolChoice = &ToolChoice{Type: "any"} // force serial tool use
-			}
-		}
-	}
+	applyRequestOptions(&anthropicReq, req.ProviderOptions)
 
 	resp, err := core.HttpClientCall[MessagesResponse](
 		ctx,
@@ -66,6 +50,47 @@ func (c *Client) Messages(ctx context.Context, model string, req *core.Request) 
 		return nil, err
 	}
 	return ToCoreResponse(&resp, model)
+}
+
+// applyRequestOptions maps request-level provider options onto the Messages body.
+// The streaming and the non-streaming path both call it: an option that only
+// reaches one call shape silently changes behaviour with the call shape.
+//
+// Thinking honors the configured type. `disabled` is expressed by leaving
+// `thinking` out — the Messages API has no "off" value to send, and the
+// effort-governed models reject `type: "disabled"` outright.
+func applyRequestOptions(anthropicReq *MessagesRequest, po core.ProviderOptions) {
+	if anthropicReq == nil || po == nil {
+		return
+	}
+	opts, ok := po.Get(Name)
+	if !ok {
+		return
+	}
+	var ao *ProviderOptions
+	switch v := opts.(type) {
+	case *ProviderOptions:
+		ao = v
+	case ProviderOptions:
+		ao = &v
+	default:
+		return
+	}
+	if ao.Thinking != nil && ao.Thinking.Type == "enabled" {
+		anthropicReq.Thinking = &ThinkingConfig{
+			Type:         "enabled",
+			BudgetTokens: ao.Thinking.BudgetTokens,
+		}
+	}
+	if ao.Thinking != nil && ao.Thinking.Type == "disabled" {
+		anthropicReq.Thinking = nil
+	}
+	if ao.Effort != nil && *ao.Effort != "" {
+		anthropicReq.OutputConfig = &OutputConfig{Effort: *ao.Effort}
+	}
+	if ao.DisableParallelToolUse != nil && *ao.DisableParallelToolUse {
+		anthropicReq.ToolChoice = &ToolChoice{Type: "any"} // force serial tool use
+	}
 }
 
 // ToAnthropicToolChoice converts a core.ToolChoice to Anthropic format.

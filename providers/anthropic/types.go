@@ -13,6 +13,17 @@ type MessagesRequest struct {
 	ToolChoice    *ToolChoice     `json:"tool_choice,omitempty"`
 	Stream        bool            `json:"stream,omitempty"`
 	Thinking      *ThinkingConfig `json:"thinking,omitempty"`
+	// OutputConfig: request-level output controls. Omitted (nil) unless a caller
+	// sets an effort — "setting the effort parameter to the model's default
+	// produces exactly the same behavior as omitting it", so nil is never wrong.
+	OutputConfig *OutputConfig `json:"output_config,omitempty"`
+}
+
+// OutputConfig is the Messages API `output_config` object. Effort is the
+// documented reasoning-effort dial (`output_config.effort`, low…max); the API
+// accepts it on every supported model without a beta header.
+type OutputConfig struct {
+	Effort Effort `json:"effort,omitempty"`
 }
 
 // Message is a single message in the Anthropic Messages API.
