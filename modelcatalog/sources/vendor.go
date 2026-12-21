@@ -83,19 +83,25 @@ func (s *vendorSource) fetchOne(ctx context.Context, vt VendorTarget) ([]modelca
 		return nil, err
 	}
 	payload, err := decodeJSON[struct {
-		Data []struct {
-			ID string `json:"id"`
-		} `json:"data"`
+		Data []map[string]any `json:"data"`
 	}](resp.Body, maxSourceBody)
 	if err != nil {
 		return nil, err
 	}
 	var out []modelcatalog.Model
 	for _, entry := range payload.Data {
-		if entry.ID == "" {
+		id, _ := entry["id"].(string)
+		if strings.TrimSpace(id) == "" {
 			continue
 		}
-		out = append(out, modelcatalog.Model{ID: entry.ID})
+		m := modelcatalog.Model{ID: id}
+		// 思考元数据（kimi coding-plan 形状，见 ParseReasoningMeta）：
+		// 有声明就带上，无声明保持零值。
+		if reasoning, cfg, _ := modelcatalog.ParseReasoningMeta(entry); reasoning {
+			m.Reasoning = modelcatalog.Value[bool]{Data: true, Present: true}
+			m.ReasoningConfig = modelcatalog.Value[modelcatalog.ReasoningConfig]{Data: cfg, Present: true}
+		}
+		out = append(out, m)
 	}
 	return out, nil
 }

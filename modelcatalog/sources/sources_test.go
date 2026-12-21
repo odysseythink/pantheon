@@ -341,7 +341,13 @@ func TestVendorSeparateScope(t *testing.T) {
 				w.WriteHeader(401)
 				return
 			}
-			_, _ = w.Write([]byte(`{"data":[{"id":"glm-new"},{"id":""}]}`))
+			// kimi coding-plan 形状：reasoning.type/effort 随条目下发；
+			// 无 reasoning 字段的条目保持零值。
+			_, _ = w.Write([]byte(`{"data":[
+				{"id":"k3","reasoning":{"type":"only","effort":{"valid":["low","high","max"],"default":"max"}}},
+				{"id":"k2","reasoning":{"type":"none"}},
+				{"id":"glm-new"},{"id":""}
+			]}`))
 			return
 		}
 		w.WriteHeader(500)
@@ -379,8 +385,20 @@ func TestVendorSeparateScope(t *testing.T) {
 	if obs.Key.Scope != "site-a" || obs.Key.Source != modelcatalog.SourceVendor {
 		t.Fatalf("vendor observation key = %+v, want vendor/site-a", obs.Key)
 	}
-	if len(obs.Models) != 1 || obs.Models[0].ID != "glm-new" {
-		t.Fatalf("vendor models = %+v, want glm-new", obs.Models)
+	if len(obs.Models) != 3 || obs.Models[0].ID != "k3" || obs.Models[2].ID != "glm-new" {
+		t.Fatalf("vendor models = %+v, want k3/k2/glm-new", obs.Models)
+	}
+	// k3：reasoning 元数据透传成 Reasoning + ReasoningConfig。
+	k3 := obs.Models[0]
+	if !k3.Reasoning.Present || !k3.Reasoning.Data {
+		t.Fatalf("k3 reasoning = %+v, want present true", k3.Reasoning)
+	}
+	if !k3.ReasoningConfig.Present || len(k3.ReasoningConfig.Data.Efforts) != 3 || k3.ReasoningConfig.Data.DefaultEffort != "max" {
+		t.Fatalf("k3 reasoning_config = %+v", k3.ReasoningConfig)
+	}
+	// k2：type=none → 不带思考元数据。
+	if k2 := obs.Models[1]; k2.Reasoning.Present || k2.ReasoningConfig.Present {
+		t.Fatalf("k2 reasoning = %+v / %+v, want absent", k2.Reasoning, k2.ReasoningConfig)
 	}
 	for _, m := range obs.Models {
 		raw, _ := json.Marshal(m)
