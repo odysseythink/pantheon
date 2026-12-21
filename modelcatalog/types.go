@@ -60,6 +60,28 @@ type Value[T any] struct {
 	Present bool
 }
 
+// MarshalJSON encodes present values as the bare data and absent values as
+// null, so storage and wire formats stay unwrapped.
+func (v Value[T]) MarshalJSON() ([]byte, error) {
+	if !v.Present {
+		return []byte("null"), nil
+	}
+	return json.Marshal(v.Data)
+}
+
+// UnmarshalJSON decodes null as absent and anything else as a present value.
+func (v *Value[T]) UnmarshalJSON(data []byte) error {
+	if string(data) == "null" {
+		*v = Value[T]{}
+		return nil
+	}
+	if err := json.Unmarshal(data, &v.Data); err != nil {
+		return err
+	}
+	v.Present = true
+	return nil
+}
+
 // Origin records which observation supplied a value.
 type Origin struct {
 	Key         Key       `json:"key"`
