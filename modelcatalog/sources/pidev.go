@@ -31,12 +31,14 @@ func NewPiDev(client modelcatalog.Doer, baseURL string) modelcatalog.Source {
 func (s *piDevSource) ID() modelcatalog.SourceID { return modelcatalog.SourcePiDev }
 
 type piModel struct {
-	ID            string `json:"id"`
-	Name          string `json:"name"`
-	Type          string `json:"type"`
-	Reasoning     bool   `json:"reasoning"`
-	ContextWindow int    `json:"context_window"`
-	ContextCamel  int    `json:"contextWindow"`
+	ID              string   `json:"id"`
+	Name            string   `json:"name"`
+	Type            string   `json:"type"`
+	Reasoning       bool     `json:"reasoning"`
+	ContextWindow   int      `json:"context_window"`
+	ContextCamel    int      `json:"contextWindow"`
+	ReasoningLevels []string `json:"reasoning_levels"`
+	LevelsCamel     []string `json:"reasoningLevels"`
 }
 
 func (s *piDevSource) Fetch(ctx context.Context, targets []modelcatalog.Target) ([]modelcatalog.Result, error) {
@@ -144,6 +146,16 @@ func (s *piDevSource) fetchOne(ctx context.Context, target modelcatalog.Target, 
 		}
 		m.Name = modelcatalog.Value[string]{Data: name, Present: true}
 		m.Reasoning = modelcatalog.Value[bool]{Data: probe.Reasoning, Present: true}
+		efforts := probe.ReasoningLevels
+		if len(efforts) == 0 {
+			efforts = probe.LevelsCamel
+		}
+		if len(efforts) > 0 {
+			m.ReasoningConfig = modelcatalog.Value[modelcatalog.ReasoningConfig]{
+				Data:    modelcatalog.ReasoningConfig{Efforts: append([]string(nil), efforts...)},
+				Present: true,
+			}
+		}
 		ctxWindow := probe.ContextWindow
 		if ctxWindow <= 0 {
 			ctxWindow = probe.ContextCamel

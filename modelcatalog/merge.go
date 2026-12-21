@@ -47,16 +47,19 @@ func Merge(seed Seed, policy Policy, previous Snapshot, observations map[Key]Obs
 		seedSites[s.ID] = &seed.Snapshot.Sites[i]
 	}
 	prevSites := map[string]*Site{}
-	var siteOrder []string
 	for i := range previous.Sites {
 		s := previous.Sites[i]
 		prevSites[s.ID] = &previous.Sites[i]
-		if _, ok := seedSites[s.ID]; !ok {
-			siteOrder = append(siteOrder, s.ID)
-		}
 	}
+	// 站点顺序：种子顺序优先，随后是仅存在于上次快照的站点（保持原序）。
+	var siteOrder []string
 	for _, s := range seed.Snapshot.Sites {
-		siteOrder = append([]string{s.ID}, siteOrder...)
+		siteOrder = append(siteOrder, s.ID)
+	}
+	for i := range previous.Sites {
+		if _, ok := seedSites[previous.Sites[i].ID]; !ok {
+			siteOrder = append(siteOrder, previous.Sites[i].ID)
+		}
 	}
 	// Sites configured only in the policy still emit (they may gain dynamic
 	// models); sorted for determinism.

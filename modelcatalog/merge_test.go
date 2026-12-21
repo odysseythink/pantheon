@@ -349,3 +349,30 @@ func allSiteModels(s Snapshot, siteID string) map[string]ResolvedModel {
 	}
 	return out
 }
+
+// TestMergeSeedSiteOrder pins: the snapshot's site order follows the seed
+// order (a previous-only site appends after the seed sites).
+func TestMergeSeedSiteOrder(t *testing.T) {
+	seed := Seed{
+		Version: "test-seed",
+		Snapshot: Snapshot{Sites: []Site{
+			{ID: "alpha"},
+			{ID: "beta"},
+			{ID: "gamma"},
+		}},
+	}
+	previous := Snapshot{Sites: []Site{{ID: "delta-dynamic"}}}
+	snap, err := Merge(seed, Policy{Version: CatalogRulesVersion}, previous, map[Key]Observation{})
+	if err != nil {
+		t.Fatalf("merge: %v", err)
+	}
+	want := []string{"alpha", "beta", "gamma", "delta-dynamic"}
+	if len(snap.Sites) != len(want) {
+		t.Fatalf("sites = %d, want %d", len(snap.Sites), len(want))
+	}
+	for i, id := range want {
+		if snap.Sites[i].ID != id {
+			t.Fatalf("site[%d] = %s, want %s", i, snap.Sites[i].ID, id)
+		}
+	}
+}

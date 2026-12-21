@@ -221,7 +221,7 @@ func TestPiConditionalRefresh(t *testing.T) {
 	})
 
 	t.Run("200 without Last-Modified is valid and stays validator-free", func(t *testing.T) {
-		client := &stubClient{status: 200, body: `[{"id":"glm-5.3","name":"GLM-5.3","type":"chat","reasoning":true,"context_window":128000},{"id":"img-1","type":"image"}]`}
+		client := &stubClient{status: 200, body: `[{"id":"glm-5.3","name":"GLM-5.3","type":"chat","reasoning":true,"context_window":128000,"reasoning_levels":["low","high","max"]},{"id":"img-1","type":"image"}]`}
 		src := NewPiDev(client, "https://pi.dev")
 		results, err := src.Fetch(context.Background(), []modelcatalog.Target{{Scope: "zai", Cached: cached}})
 		if err != nil {
@@ -236,6 +236,10 @@ func TestPiConditionalRefresh(t *testing.T) {
 		}
 		if len(obs.Models) != 1 || obs.Models[0].ID != "glm-5.3" {
 			t.Fatalf("non-chat models must be filtered, raw kept, got %+v", obs.Models)
+		}
+		// 同步档位必须进 ReasoningConfig（活刷新不得降级 pi CLI 导入的档位）。
+		if glm := obs.Models[0]; len(glm.ReasoningConfig.Data.Efforts) != 3 || glm.ReasoningConfig.Data.Efforts[2] != "max" {
+			t.Fatalf("pi reasoning_levels = %+v, want [low high max]", glm.ReasoningConfig)
 		}
 		if obs.ConfirmedAt.IsZero() {
 			t.Fatal("valid 200 must be confirmed")
