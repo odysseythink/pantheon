@@ -2,8 +2,11 @@ package catwalk
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
@@ -79,6 +82,38 @@ func listFromCatwalk(ctx context.Context, providerName string) ([]core.Model, er
 	cacheExpiry = time.Now().Add(cacheTTL)
 
 	return matchProvider(cacheData, providerName)
+}
+
+// ListRemoteModels 仅拉取 Catwalk 的公开 /v2/providers 目录（无缓存、无
+// 回退），返回 provider id → 模型列表，供目录库的 Catwalk 来源适配器批量
+// 复用。旧的 ListModels 继续使用缓存与厂商回退行为。
+func ListRemoteModels(ctx context.Context, client interface {
+	Do(*http.Request) (*http.Response, error)
+}, baseURL string) (map[string][]core.Model, error) {
+	url := strings.TrimRight(baseURL, "/") + "/v2/providers"
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Accept", "application/json")
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("catwalk: %w", ErrCatwalkUnavailable)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("catwalk: HTTP %d: %w", resp.StatusCode, ErrCatwalkUnavailable)
+	}
+	var entries []providerEntry
+	dec := json.NewDecoder(io.LimitReader(resp.Body, 8<<20))
+	if err := dec.Decode(&entries); err != nil {
+		return nil, fmt.Errorf("catwalk decode: %w", err)
+	}
+	out := make(map[string][]core.Model, len(entries))
+	for _, entry := range entries {
+		out[entry.ID] = entry.Models
+	}
+	return out, nil
 }
 
 func fetchCatwalk(ctx context.Context) ([]providerEntry, error) {
