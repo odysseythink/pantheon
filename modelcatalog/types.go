@@ -150,6 +150,7 @@ func (s Snapshot) Models(siteID string) []ResolvedModel {
 		}
 		for _, m := range site.Models {
 			if m.Active {
+				m.Model = cloneModel(m.Model)
 				m.Origins = copyOrigins(m.Origins)
 				out = append(out, m)
 			}
@@ -192,6 +193,8 @@ type SitePolicy struct {
 	// Pins are hand-reviewed values; a pinned model's present fields win over
 	// every source. Keyed by case-insensitive model match key.
 	Pins map[string]Model
+	// AllowModel filters discoveries while retaining explicitly seeded models.
+	AllowModel func(id string) bool
 }
 
 // Binding connects a site to one source observation. AllowAdd decides whether
@@ -207,11 +210,33 @@ type Binding struct {
 // raw fields; Unavailable marks an authoritative empty/failed read so the
 // merge can distinguish "confirmed gone" from "source absent".
 type Observation struct {
-	Key          Key       `json:"key"`
-	Models       []Model   `json:"models"`
-	ConfirmedAt  time.Time `json:"confirmed_at"`
-	CheckedAt    time.Time `json:"checked_at"`
-	LastModified time.Time `json:"last_modified,omitempty"`
-	ETag         string    `json:"etag,omitempty"`
-	Unavailable  bool      `json:"unavailable,omitempty"`
+	Key          Key               `json:"key"`
+	Models       []Model           `json:"models"`
+	RawModels    []json.RawMessage `json:"raw_models,omitempty"`
+	ConfirmedAt  time.Time         `json:"confirmed_at"`
+	CheckedAt    time.Time         `json:"checked_at"`
+	LastModified time.Time         `json:"last_modified,omitempty"`
+	ETag         string            `json:"etag,omitempty"`
+	Unavailable  bool              `json:"unavailable,omitempty"`
+}
+
+func cloneModel(m Model) Model {
+	m.Raw = append(json.RawMessage(nil), m.Raw...)
+	m.Input.Data = append([]string(nil), m.Input.Data...)
+	m.ReasoningConfig.Data.Efforts = append([]string(nil), m.ReasoningConfig.Data.Efforts...)
+	return m
+}
+
+func cloneObservation(obs Observation) Observation {
+	models := make([]Model, len(obs.Models))
+	for i, model := range obs.Models {
+		models[i] = cloneModel(model)
+	}
+	obs.Models = models
+	rawModels := make([]json.RawMessage, len(obs.RawModels))
+	for i, raw := range obs.RawModels {
+		rawModels[i] = append(json.RawMessage(nil), raw...)
+	}
+	obs.RawModels = rawModels
+	return obs
 }

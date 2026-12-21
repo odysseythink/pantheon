@@ -11,7 +11,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -34,7 +36,7 @@ type piModel struct {
 	ID              string   `json:"id"`
 	Name            string   `json:"name"`
 	Type            string   `json:"type"`
-	Reasoning       bool     `json:"reasoning"`
+	Reasoning       *bool    `json:"reasoning"`
 	ContextWindow   int      `json:"context_window"`
 	ContextCamel    int      `json:"contextWindow"`
 	ReasoningLevels []string `json:"reasoning_levels"`
@@ -63,7 +65,7 @@ func (s *piDevSource) Fetch(ctx context.Context, targets []modelcatalog.Target) 
 
 func (s *piDevSource) fetchOne(ctx context.Context, target modelcatalog.Target, now time.Time) (modelcatalog.Observation, error) {
 	cached := target.Cached
-	hasBody := cached != nil && len(cached.Models) > 0
+	hasBody := cached != nil && (len(cached.Models) > 0 || len(cached.RawModels) > 0)
 	url := fmt.Sprintf("%s/api/models/providers/%s?types=chat,image,classifier", s.baseURL, target.Scope)
 	req, err := newRequest(ctx, "GET", url)
 	if err != nil {
@@ -90,6 +92,7 @@ func (s *piDevSource) fetchOne(ctx context.Context, target modelcatalog.Target, 
 		obs := modelcatalog.Observation{
 			Key:          key,
 			Models:       cached.Models,
+			RawModels:    cached.RawModels,
 			ConfirmedAt:  cached.ConfirmedAt,
 			CheckedAt:    now,
 			LastModified: cached.LastModified,
@@ -121,6 +124,7 @@ func (s *piDevSource) fetchOne(ctx context.Context, target modelcatalog.Target, 
 		Key:         key,
 		ConfirmedAt: now,
 		CheckedAt:   now,
+		RawModels:   entries,
 	}
 	if etag := resp.Header.Get("ETag"); etag != "" {
 		obs.ETag = etag
@@ -131,49 +135,61 @@ func (s *piDevSource) fetchOne(ctx context.Context, target modelcatalog.Target, 
 		}
 	}
 	for _, entry := range entries {
-		var probe piModel
-		if json.Unmarshal(entry, &probe) != nil || probe.ID == "" {
-			continue
+		if model, ok := DecodePiModel(entry); ok {
+			obs.Models = append(obs.Models, model)
 		}
-		// 只消费 chat 模型（image/classifier 是其他域的形状）。
-		if probe.Type != "" && probe.Type != "chat" {
-			continue
-		}
-		m := modelcatalog.Model{ID: probe.ID}
-		name := probe.Name
-		if name == "" {
-			name = probe.ID
-		}
-		m.Name = modelcatalog.Value[string]{Data: name, Present: true}
-		m.Reasoning = modelcatalog.Value[bool]{Data: probe.Reasoning, Present: true}
-		efforts := probe.ReasoningLevels
-		if len(efforts) == 0 {
-			efforts = probe.LevelsCamel
-		}
-		if len(efforts) > 0 {
-			m.ReasoningConfig = modelcatalog.Value[modelcatalog.ReasoningConfig]{
-				Data:    modelcatalog.ReasoningConfig{Efforts: append([]string(nil), efforts...)},
-				Present: true,
-			}
-		}
-		ctxWindow := probe.ContextWindow
-		if ctxWindow <= 0 {
-			ctxWindow = probe.ContextCamel
-		}
-		if ctxWindow > 0 {
-			m.ContextWindow = modelcatalog.Value[int]{Data: ctxWindow, Present: true}
-		}
-		m.Raw = append(json.RawMessage(nil), entry...)
-		obs.Models = append(obs.Models, m)
 	}
 	return obs, nil
+}
+
+// DecodePiModel normalizes one chat entry from pi.dev or its CLI cache.
+func DecodePiModel(entry json.RawMessage) (modelcatalog.Model, bool) {
+	var probe piModel
+	if json.Unmarshal(entry, &probe) != nil || probe.ID == "" {
+		return modelcatalog.Model{}, false
+	}
+	// 只消费 chat 模型（image/classifier 是其他域的形状）。
+	if probe.Type != "" && probe.Type != "chat" {
+		return modelcatalog.Model{}, false
+	}
+	m := modelcatalog.Model{ID: probe.ID}
+	name := probe.Name
+	if name == "" {
+		name = probe.ID
+	}
+	m.Name = modelcatalog.Value[string]{Data: name, Present: true}
+	if probe.Reasoning != nil {
+		m.Reasoning = modelcatalog.Value[bool]{Data: *probe.Reasoning, Present: true}
+	}
+	efforts := probe.ReasoningLevels
+	if len(efforts) == 0 {
+		efforts = probe.LevelsCamel
+	}
+	if len(efforts) > 0 {
+		if !m.Reasoning.Present {
+			m.Reasoning = modelcatalog.Value[bool]{Data: true, Present: true}
+		}
+		m.ReasoningConfig = modelcatalog.Value[modelcatalog.ReasoningConfig]{
+			Data:    modelcatalog.ReasoningConfig{Efforts: append([]string(nil), efforts...)},
+			Present: true,
+		}
+	}
+	ctxWindow := probe.ContextWindow
+	if ctxWindow <= 0 {
+		ctxWindow = probe.ContextCamel
+	}
+	if ctxWindow > 0 {
+		m.ContextWindow = modelcatalog.Value[int]{Data: ctxWindow, Present: true}
+	}
+	m.Raw = append(json.RawMessage(nil), entry...)
+	return m, true
 }
 
 // parsePiBody 解析 pi.dev 的三种形状：数组 / {models:[...]} / 对象映射。
 func parsePiBody(raw []byte) ([]json.RawMessage, error) {
 	trimmed := strings.TrimSpace(string(raw))
 	if trimmed == "" {
-		return nil, nil
+		return nil, fmt.Errorf("empty model catalog body")
 	}
 	switch trimmed[0] {
 	case '[':
@@ -189,14 +205,14 @@ func parsePiBody(raw []byte) ([]json.RawMessage, error) {
 		}
 		if models, ok := parsed["models"]; ok {
 			var entries []json.RawMessage
-			if json.Unmarshal(models, &entries) != nil {
+			if json.Unmarshal(models, &entries) != nil || entries == nil {
 				return nil, fmt.Errorf("invalid model catalog models array")
 			}
 			return entries, nil
 		}
 		entries := make([]json.RawMessage, 0, len(parsed))
-		for _, value := range parsed {
-			entries = append(entries, value)
+		for _, key := range slices.Sorted(maps.Keys(parsed)) {
+			entries = append(entries, parsed[key])
 		}
 		return entries, nil
 	default:

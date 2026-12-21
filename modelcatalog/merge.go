@@ -11,7 +11,7 @@ import (
 // CatalogRulesVersion is the merge rule set this package implements. A policy
 // claiming a newer version is rejected so hosts never merge with unknown
 // semantics.
-const CatalogRulesVersion = 1
+const CatalogRulesVersion = 2
 
 // ErrPolicyVersion is returned when the policy declares an unsupported rule
 // version.
@@ -22,7 +22,7 @@ var ErrPolicyVersion = errors.New("modelcatalog: unsupported policy version")
 // function: inputs are never mutated and the output shares no backing arrays
 // with them.
 //
-// Semantics (CatalogRulesVersion 1):
+// Semantics:
 //   - pins > seed fields > source candidates (binding order), FieldOrder
 //     overrides the source order for one field on one site only;
 //   - the context window is resolved first, then input/output limits are
@@ -154,7 +154,7 @@ func mergeSite(siteID string, seedSite, prevSite *Site, sp SitePolicy, observati
 		for _, om := range obs.Models {
 			k := matchKey(om.ID)
 			existing, ok := index[k]
-			if !ok && !b.AllowAdd {
+			if !ok && (!b.AllowAdd || (sp.AllowModel != nil && !sp.AllowModel(om.ID))) {
 				// AllowAdd=false bindings only feed known models.
 				continue
 			}
@@ -249,7 +249,7 @@ func resolveEntry(e *mergeEntry, sp SitePolicy, siteHasObs bool) ResolvedModel {
 		resolved.MaxInputTokens = c.Value
 		setOrigin(&resolved, FieldMaxInputTokens, c.Origin)
 	}
-	if c, ok := firstValid(intCandidates(e, sp, FieldMaxOutputTokens), limitValid); ok {
+	if c, ok := firstValid(intCandidates(e, sp, FieldMaxOutputTokens), func(v int) bool { return v > 0 && (ctx == 0 || v < ctx) }); ok {
 		resolved.MaxOutputTokens = c.Value
 		setOrigin(&resolved, FieldMaxOutputTokens, c.Origin)
 	}
@@ -288,13 +288,23 @@ func resolveEntry(e *mergeEntry, sp SitePolicy, siteHasObs bool) ResolvedModel {
 			setOrigin(&resolved, FieldDefaultMode, cfgC.Origin)
 		}
 	}
-	effValid := func(efforts []string) bool { return len(efforts) > 0 }
-	effC, effOK := firstValid(effortsCandidates(e, sp), effValid)
-	if effOK {
-		resolved.ReasoningConfig.Data.Efforts = effC.Value.Data
-		setOrigin(&resolved, FieldReasoningEfforts, effC.Origin)
+	if mode, ok := firstValid(reasoningModeCandidates(e, sp), func(ReasoningConfig) bool { return true }); ok {
+		cfg := &resolved.ReasoningConfig.Data
+		cfg.ToggleOnly = mode.Value.Data.ToggleOnly
+		cfg.Efforts = mode.Value.Data.Efforts
+		if cfg.ToggleOnly || !containsEffort(cfg.Efforts, cfg.DefaultEffort) {
+			cfg.DefaultEffort = ""
+			delete(resolved.Origins, FieldDefaultEffort)
+		}
+		delete(resolved.Origins, FieldReasoningToggle)
+		if cfg.ToggleOnly {
+			setOrigin(&resolved, FieldReasoningToggle, mode.Origin)
+		} else {
+			setOrigin(&resolved, FieldReasoningEfforts, mode.Origin)
+		}
 	}
 
+	resolved.Model = cloneModel(resolved.Model)
 	return resolved
 }
 
@@ -456,28 +466,44 @@ func configCandidates(e *mergeEntry, sp SitePolicy) []Candidate[ReasoningConfig]
 	return out
 }
 
-// effortsCandidates derives the efforts sub-field candidates from the config
-// candidates that carry a non-empty ladder.
-func effortsCandidates(e *mergeEntry, sp SitePolicy) []Candidate[[]string] {
-	var out []Candidate[[]string]
-	seedOrigin := Origin{Key: Key{Source: SourceSeed, Scope: e.originalID}}
-	if e.pin != nil && e.pin.ReasoningConfig.Present && len(e.pin.ReasoningConfig.Data.Efforts) > 0 {
-		out = append(out, Candidate[[]string]{Value: Value[[]string]{Data: e.pin.ReasoningConfig.Data.Efforts, Present: true}, Origin: seedOrigin})
-	}
-	if e.seedBody != nil && e.seedBody.ReasoningConfig.Present && len(e.seedBody.ReasoningConfig.Data.Efforts) > 0 {
-		out = append(out, Candidate[[]string]{Value: Value[[]string]{Data: e.seedBody.ReasoningConfig.Data.Efforts, Present: true}, Origin: seedOrigin})
-	}
-	for _, h := range orderedHits(e, sp, FieldReasoningEfforts) {
-		if h.model.ReasoningConfig.Present && len(h.model.ReasoningConfig.Data.Efforts) > 0 {
-			v := Value[[]string]{Data: h.model.ReasoningConfig.Data.Efforts, Present: true}
-			out = append(out, Candidate[[]string]{Value: v, Origin: originOf(h)})
+// Resolve toggle and effort as one choice. A lower-priority ladder cannot
+// fill an explicitly toggle-only mode.
+func reasoningModeCandidates(e *mergeEntry, sp SitePolicy) []Candidate[ReasoningConfig] {
+	var out []Candidate[ReasoningConfig]
+	add := func(m *Model, origin Origin) {
+		if m != nil && m.ReasoningConfig.Present {
+			cfg := m.ReasoningConfig.Data
+			if cfg.ToggleOnly || len(cfg.Efforts) > 0 {
+				if cfg.ToggleOnly {
+					cfg.Efforts = nil
+				}
+				out = append(out, Candidate[ReasoningConfig]{Value: Value[ReasoningConfig]{Data: cfg, Present: true}, Origin: origin})
+			}
 		}
 	}
-	if e.prev != nil && e.prev.ReasoningConfig.Present && len(e.prev.ReasoningConfig.Data.Efforts) > 0 {
-		v := Value[[]string]{Data: e.prev.ReasoningConfig.Data.Efforts, Present: true}
-		out = append(out, Candidate[[]string]{Value: v, Origin: prevOrigin(e.prev, FieldReasoningEfforts)})
+	seedOrigin := Origin{Key: Key{Source: SourceSeed, Scope: e.originalID}}
+	add(e.pin, seedOrigin)
+	add(e.seedBody, seedOrigin)
+	for _, hit := range orderedHits(e, sp, FieldReasoningEfforts) {
+		add(&hit.model, originOf(hit))
+	}
+	if e.prev != nil {
+		field := FieldReasoningEfforts
+		if e.prev.ReasoningConfig.Data.ToggleOnly {
+			field = FieldReasoningToggle
+		}
+		add(&e.prev.Model, prevOrigin(e.prev, field))
 	}
 	return out
+}
+
+func containsEffort(efforts []string, effort string) bool {
+	for _, value := range efforts {
+		if value == effort {
+			return true
+		}
+	}
+	return false
 }
 
 func originOf(h mergeHit) Origin {

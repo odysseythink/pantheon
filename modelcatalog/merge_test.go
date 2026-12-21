@@ -376,3 +376,29 @@ func TestMergeSeedSiteOrder(t *testing.T) {
 		}
 	}
 }
+
+func TestMergeReasoningModeTransition(t *testing.T) {
+	key := Key{Source: SourceModelsDev, Scope: "upstream"}
+	const site = "site"
+	policy := Policy{Sites: map[string]SitePolicy{site: {Bindings: []Binding{{Key: key, AllowAdd: true}}}}}
+	merge := func(previous Snapshot, config ReasoningConfig) Snapshot {
+		t.Helper()
+		model := Model{ID: "m", ReasoningConfig: Value[ReasoningConfig]{Data: config, Present: true}}
+		next, err := Merge(Seed{}, policy, previous, map[Key]Observation{key: {Key: key, Models: []Model{model}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return next
+	}
+	first := merge(Snapshot{}, ReasoningConfig{Efforts: []string{"low", "high"}, DefaultEffort: "high"})
+	second := merge(first, ReasoningConfig{ToggleOnly: true})
+	got := second.Models(site)[0].ReasoningConfig.Data
+	if !got.ToggleOnly || len(got.Efforts) != 0 || got.DefaultEffort != "" {
+		t.Fatalf("toggle-only retained stale effort configuration: %+v", got)
+	}
+	third := merge(second, ReasoningConfig{Efforts: []string{"max"}})
+	got = third.Models(site)[0].ReasoningConfig.Data
+	if got.ToggleOnly || len(got.Efforts) != 1 || got.Efforts[0] != "max" {
+		t.Fatalf("effort mode retained stale toggle-only flag: %+v", got)
+	}
+}

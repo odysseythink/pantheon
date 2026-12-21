@@ -8,6 +8,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
+	"slices"
 	"time"
 
 	"github.com/odysseythink/pantheon/modelcatalog"
@@ -70,7 +72,7 @@ type devModel struct {
 		Context int `json:"context"`
 		Output  int `json:"output"`
 	} `json:"limit"`
-	Reasoning        bool                `json:"reasoning"`
+	Reasoning        *bool               `json:"reasoning"`
 	ReasoningOptions devReasoningOptions `json:"reasoning_options"`
 }
 
@@ -130,8 +132,8 @@ func (s *modelsDevSource) Fetch(ctx context.Context, targets []modelcatalog.Targ
 			results = append(results, modelcatalog.Result{Observation: obs})
 			continue
 		}
-		for id, dm := range entry.Models {
-			obs.Models = append(obs.Models, devToModel(id, dm))
+		for _, id := range slices.Sorted(maps.Keys(entry.Models)) {
+			obs.Models = append(obs.Models, devToModel(id, entry.Models[id]))
 		}
 		results = append(results, modelcatalog.Result{Observation: obs})
 	}
@@ -143,16 +145,18 @@ func devToModel(id string, dm devModel) modelcatalog.Model {
 	if dm.Name != "" {
 		m.Name = modelcatalog.Value[string]{Data: dm.Name, Present: true}
 	}
-	if dm.Limit.Context > 0 {
+	if dm.Limit.Context >= 4096 && dm.Limit.Context < 8<<20 {
 		m.ContextWindow = modelcatalog.Value[int]{Data: dm.Limit.Context, Present: true}
 	}
-	if dm.Limit.Output > 0 {
+	if dm.Limit.Output > 0 && dm.Limit.Output < 8<<20 && (dm.Limit.Context == 0 || dm.Limit.Output < dm.Limit.Context) {
 		m.MaxOutputTokens = modelcatalog.Value[int]{Data: dm.Limit.Output, Present: true}
 	}
 	if len(dm.Modalities.Input) > 0 {
 		m.Input = modelcatalog.Value[[]string]{Data: append([]string(nil), dm.Modalities.Input...), Present: true}
 	}
-	m.Reasoning = modelcatalog.Value[bool]{Data: dm.Reasoning, Present: true}
+	if dm.Reasoning != nil {
+		m.Reasoning = modelcatalog.Value[bool]{Data: *dm.Reasoning, Present: true}
+	}
 	opts := dm.ReasoningOptions
 	switch {
 	case opts.Type == "effort" && len(opts.Values) > 0:
@@ -165,6 +169,9 @@ func devToModel(id string, dm devModel) modelcatalog.Model {
 			Data:    modelcatalog.ReasoningConfig{ToggleOnly: true},
 			Present: true,
 		}
+	}
+	if !m.Reasoning.Present && m.ReasoningConfig.Present {
+		m.Reasoning = modelcatalog.Value[bool]{Data: true, Present: true}
 	}
 	if raw, err := json.Marshal(dm); err == nil {
 		m.Raw = raw

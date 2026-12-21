@@ -119,10 +119,15 @@ func (s *Service) Snapshot() Snapshot {
 	return copySnapshot(s.published().snapshot)
 }
 
+// Models returns the active models for a single site.
+func (s *Service) Models(siteID string) []ResolvedModel {
+	return s.published().snapshot.Models(siteID)
+}
+
 // Observation returns a copy of the committed observation for key.
 func (s *Service) Observation(key Key) (Observation, bool) {
 	obs, ok := s.published().obs[key]
-	return obs, ok
+	return cloneObservation(obs), ok
 }
 
 // RefreshReport summarizes one Refresh round.
@@ -142,7 +147,8 @@ type RefreshRequest struct {
 	MaxAge time.Duration
 	// Imports are host-validated caches (e.g. pi CLI interop files); an
 	// import only replaces the committed observation when its ConfirmedAt is
-	// strictly later (equal time keeps the local one).
+	// strictly later than the local confirmation and check timestamps.
+	// A request containing only Imports does not fetch from the network.
 	Imports []Observation
 }
 
@@ -164,8 +170,8 @@ func (s *Service) Refresh(ctx context.Context, req RefreshRequest) (RefreshRepor
 	imported := map[Key]bool{}
 	for _, imp := range req.Imports {
 		committed, ok := obs[imp.Key]
-		if !ok || imp.ConfirmedAt.After(committed.ConfirmedAt) {
-			next := imp
+		if !ok || (imp.ConfirmedAt.After(committed.ConfirmedAt) && imp.ConfirmedAt.After(committed.CheckedAt)) {
+			next := cloneObservation(imp)
 			if next.CheckedAt.IsZero() {
 				next.CheckedAt = now
 			}
@@ -175,9 +181,9 @@ func (s *Service) Refresh(ctx context.Context, req RefreshRequest) (RefreshRepor
 		}
 	}
 
-	// Which keys to fetch. Empty Keys = full refresh over configured sources.
+	// Which keys to fetch. An empty request refreshes configured sources.
 	keys := req.Keys
-	if len(keys) == 0 {
+	if len(keys) == 0 && len(req.Imports) == 0 {
 		for id := range s.sources {
 			keys = append(keys, Key{Source: id})
 		}
@@ -201,7 +207,7 @@ func (s *Service) Refresh(ctx context.Context, req RefreshRequest) (RefreshRepor
 		}
 		target := Target{Scope: key.Scope}
 		if cached, ok := obs[key]; ok {
-			cachedCopy := cached
+			cachedCopy := cloneObservation(cached)
 			target.Cached = &cachedCopy
 		}
 		bySource[key.Source] = append(bySource[key.Source], target)
@@ -213,7 +219,7 @@ func (s *Service) Refresh(ctx context.Context, req RefreshRequest) (RefreshRepor
 		src := s.sources[id]
 		results, err := src.Fetch(ctx, bySource[id])
 		for _, result := range results {
-			resultObs := result.Observation
+			resultObs := cloneObservation(result.Observation)
 			if resultObs.CheckedAt.IsZero() {
 				resultObs.CheckedAt = now
 			}
@@ -281,6 +287,7 @@ func copySnapshot(in Snapshot) Snapshot {
 		if len(site.Models) > 0 {
 			out.Sites[i].Models = make([]ResolvedModel, len(site.Models))
 			for j, m := range site.Models {
+				m.Model = cloneModel(m.Model)
 				m.Origins = copyOrigins(m.Origins)
 				out.Sites[i].Models[j] = m
 			}
