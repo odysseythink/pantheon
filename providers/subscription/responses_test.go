@@ -279,3 +279,50 @@ func firstPartImage(m *schema.Message) string {
 	}
 	return ""
 }
+
+// Fix-review 1：UserInputMultiContent 路径的图片同样受预算约束（评审
+// Important-1：原实现重建循环只看 MultiContent，现代 schema 路径静默失守）。
+func TestTrimImagesUserInputMultiContentPath(t *testing.T) {
+	huge := strings.Repeat("B", 29*1024*1024)
+	big := strings.Repeat("A", 2*1024*1024)
+	messages := []*schema.Message{
+		{Role: schema.User, UserInputMultiContent: []schema.MessageInputPart{
+			{Type: schema.ChatMessagePartTypeImageURL, Image: &schema.MessageInputImage{MessagePartCommon: schema.MessagePartCommon{URL: strPtr("data:image/png;base64," + big)}}},
+		}},
+		{Role: schema.User, UserInputMultiContent: []schema.MessageInputPart{
+			{Type: schema.ChatMessagePartTypeImageURL, Image: &schema.MessageInputImage{MessagePartCommon: schema.MessagePartCommon{URL: strPtr("data:image/png;base64," + huge)}}},
+		}},
+	}
+	trimmed := TrimImagesToBudget(messages, ImageByteBudget)
+	if got := trimmed[0].MultiContent; len(got) != 1 || got[0].Type != schema.ChatMessagePartTypeText || !strings.Contains(got[0].Text, "Image omitted") {
+		t.Fatalf("oldest (UserInputMultiContent) not trimmed: %+v", got)
+	}
+	if len(trimmed[1].MultiContent) != 0 || trimmed[1].UserInputMultiContent == nil {
+		t.Fatalf("newest must survive via original field: %+v / %+v", trimmed[1].MultiContent, trimmed[1].UserInputMultiContent)
+	}
+	if messages[0].UserInputMultiContent[0].Image == nil {
+		t.Fatal("input history was mutated")
+	}
+}
+
+func strPtr(s string) *string { return &s }
+
+// Fix-review 3：单条 SSE data 行超过 64KB（大 arguments 的 done 事件）不得
+// 死于 bufio.ErrTooLong。
+func TestStreamLargeSSELine(t *testing.T) {
+	big := strings.Repeat("x", 128*1024)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte(`data: {"type":"response.function_call_arguments.done","item_id":"i1","call_id":"c1","arguments":"` + big + `"}` + "\n\n"))
+	}))
+	defer server.Close()
+	client := NewResponsesClient(server.URL, http.DefaultClient)
+	reader, err := client.Stream(context.Background(), "t", map[string]any{})
+	if err != nil {
+		t.Fatalf("stream: %v", err)
+	}
+	ev, err := reader.Next()
+	if err != nil || ev.ToolUpdate == nil || len(ev.ToolUpdate.Arguments) < 128*1024 {
+		t.Fatalf("ev=%+v err=%v, want large tool update", ev, err)
+	}
+}

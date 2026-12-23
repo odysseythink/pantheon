@@ -165,7 +165,11 @@ func TrimImagesToBudget(messages []*schema.Message, maxBytes int) []*schema.Mess
 	out := make([]*schema.Message, len(messages))
 	copy(out, messages)
 	for mi, msg := range out {
-		parts := msg.MultiContent
+		// 重建走同一 messageParts 视图（UserInputMultiContent 两条路径都被
+		// 预算约束），替换结果统一写回 clone 的 MultiContent 并清掉
+		// UserInputMultiContent——BuildPayload 同样经 messageParts 读，形状
+		// 一致；原消息不改。
+		parts := messageParts(msg)
 		if len(parts) == 0 {
 			continue
 		}
@@ -180,6 +184,7 @@ func TrimImagesToBudget(messages []*schema.Message, maxBytes int) []*schema.Mess
 		}
 		if changed {
 			clone := *msg
+			clone.UserInputMultiContent = nil
 			clone.MultiContent = replaced
 			out[mi] = &clone
 		}
@@ -283,7 +288,11 @@ func (c *ResponsesClient) Stream(ctx context.Context, accessToken string, payloa
 		response.Body.Close()
 		return nil, classifyHTTPError(response.StatusCode, string(raw))
 	}
-	return &StreamReader{scanner: bufio.NewScanner(io.LimitReader(response.Body, 1<<30)), body: response.Body, ctx: ctx}, nil
+	scanner := bufio.NewScanner(io.LimitReader(response.Body, 1<<30))
+	// 单条 SSE data 行可远超 64KB（function_call_arguments.done 携带全量
+	// arguments）——上限提到 8MB，超限仍按错误终止而不是误吞。
+	scanner.Buffer(make([]byte, 0, 64*1024), 8<<20)
+	return &StreamReader{scanner: scanner, body: response.Body, ctx: ctx}, nil
 }
 
 // classifyHTTPError 把 token/model 端点的非 2xx 映射为 ErrorKind

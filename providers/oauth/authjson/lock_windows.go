@@ -41,9 +41,14 @@ type winLockHandle struct {
 }
 
 func (h *winLockHandle) Unlock() error {
-	defer windows.CloseHandle(h.handle)
 	var overlapped windows.Overlapped
 	if err := windows.UnlockFileEx(h.handle, 0, 1, 0, &overlapped); err != nil {
+		windows.CloseHandle(h.handle)
+		return err
+	}
+	// 顺序不可倒：句柄以 share mode 0 打开（无 FILE_SHARE_DELETE），
+	// CloseHandle 之前 os.Remove 必然失败。
+	if err := windows.CloseHandle(h.handle); err != nil {
 		return err
 	}
 	return os.Remove(h.path)
