@@ -27,7 +27,7 @@ func AcquireFileLock(path string) (LockHandle, error) {
 		windows.LOCKFILE_EXCLUSIVE_LOCK|windows.LOCKFILE_FAIL_IMMEDIATELY,
 		0, 1, 0, &overlapped); err != nil {
 		_ = windows.CloseHandle(handle)
-		return nil, fmt.Errorf("auth lock busy: %w", err)
+		return nil, fmt.Errorf("%w: %v", ErrLockBusy, err)
 	}
 	return &winLockHandle{handle: handle, path: path}, nil
 }

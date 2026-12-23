@@ -18,7 +18,7 @@ func AcquireFileLock(path string) (LockHandle, error) {
 	}
 	if err := syscall.Flock(int(file.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 		file.Close()
-		return nil, fmt.Errorf("auth lock busy: %w", err)
+		return nil, fmt.Errorf("%w: %v", ErrLockBusy, err)
 	}
 	return &flockHandle{file: file}, nil
 }
