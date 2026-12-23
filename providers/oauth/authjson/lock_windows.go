@@ -3,6 +3,7 @@
 package authjson
 
 import (
+	"errors"
 	"fmt"
 
 	"golang.org/x/sys/windows"
@@ -20,6 +21,11 @@ func AcquireFileLock(path string) (LockHandle, error) {
 		0, // 不共享：锁语义的第二道保险
 		nil, windows.OPEN_ALWAYS, windows.FILE_ATTRIBUTE_NORMAL, 0)
 	if err != nil {
+		// share mode 0 下第二个打开者在 CreateFile 阶段就会因共享冲突失败，根本到不了 LockFileEx；
+		// 这里必须同样归一为 ErrLockBusy，否则上层锁等待重试在 Windows 上完全失效。
+		if errors.Is(err, windows.ERROR_SHARING_VIOLATION) || errors.Is(err, windows.ERROR_LOCK_VIOLATION) {
+			return nil, fmt.Errorf("%w: %v", ErrLockBusy, err)
+		}
 		return nil, err
 	}
 	var overlapped windows.Overlapped
