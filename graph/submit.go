@@ -155,6 +155,10 @@ func runSubmitAgent(ctx context.Context, spec submitAgentSpec) error {
 				Tools:                allTools,
 				ExecuteSequentially:  true,
 				ToolArgumentsHandler: healToolArguments,
+
+				UnknownToolsHandler: func(ctx context.Context, name, input string) (string, error) {
+					return errorToolJSON("unknown tool: " + name), nil
+				},
 			},
 		},
 		Handlers: []adk.ChatModelAgentMiddleware{mw},
@@ -180,6 +184,14 @@ func runSubmitAgent(ctx context.Context, spec submitAgentSpec) error {
 		}
 		if ev.Err != nil {
 			if errors.Is(ev.Err, adk.ErrExceedMaxIterations) {
+				break
+			}
+			if spec.hasResult != nil && spec.hasResult() {
+				for {
+					if _, ok := iter.Next(); !ok {
+						break
+					}
+				}
 				break
 			}
 			return fmt.Errorf("%s: %w", spec.agentName, ev.Err)

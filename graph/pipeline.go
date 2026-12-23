@@ -101,15 +101,15 @@ func (p *Pipeline) beginFlight(ctx context.Context, sourceID string) (context.Co
 }
 
 type batchRunSpec struct {
-	sourceID     string
-	kind         string
-	label        string
-	jobKey       string
-	partIndex    int
-	partTotal    int
-	totalBatches int
-	extract      func(ctx context.Context, rec func(CallUsage)) (SessionFindings, error)
-	mergeSource  func(foldedAt string) MergeSource
+	sourceID          string
+	kind              string
+	label             string
+	jobKey            string
+	partIndex         int
+	partTotal         int
+	extract           func(ctx context.Context, rec func(CallUsage)) (SessionFindings, error)
+	mergeSource       func(foldedAt string) MergeSource
+	checkSourceExists bool
 }
 
 func (p *Pipeline) runOneBatch(runCtx context.Context, b batchRunSpec) (EmissionStats, error) {
@@ -187,7 +187,7 @@ func (p *Pipeline) execBatch(runCtx context.Context, b batchRunSpec, setPhase fu
 	if err := runCtx.Err(); err != nil {
 		return EmissionStats{}, err
 	}
-	if p.sourceExists != nil && !p.sourceExists(b.sourceID) {
+	if b.checkSourceExists && p.sourceExists != nil && !p.sourceExists(b.sourceID) {
 		return EmissionStats{}, fmt.Errorf("%w: source %s deleted mid-run", ErrNotFound, b.sourceID)
 	}
 	mergeNow := p.now()
@@ -261,6 +261,7 @@ func (p *Pipeline) RunSession(ctx context.Context, in SessionInput) (EmissionSta
 			extract: func(c context.Context, rec func(CallUsage)) (SessionFindings, error) {
 				return p.extractWithUsage(c, ExtractRequest{SourceID: in.ChatID, ViewText: view, BatchMessageIDs: batchIDs}, rec)
 			},
+			checkSourceExists: true,
 			mergeSource: func(foldedAt string) MergeSource {
 				for j := range covEntries {
 					covEntries[j].FoldedAt = foldedAt

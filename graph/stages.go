@@ -99,9 +99,13 @@ type PipelineConfig struct {
 	ChunkTokens            int
 	ExtractorMaxIterations int
 	AuditorMaxIterations   int
-	SourceExists           func(sourceID string) bool
-	OnUsage                func(RunUsage)
-	Now                    func() time.Time
+	// SourceExists, when non-nil, is consulted only for session (chat) runs: during
+	// pre-flight and immediately before merging each session batch. It is never
+	// called with notes "src_" ids (notes sources are upserted by ImportNotes itself).
+	// Nil defaults to always true.
+	SourceExists func(sourceID string) bool
+	OnUsage      func(RunUsage)
+	Now          func() time.Time
 }
 
 type Pipeline struct {
