@@ -77,6 +77,12 @@ func readFormatVersion(dir string) int {
 	if !ok || math.Trunc(f) != f {
 		return 0
 	}
+	if f >= float64(math.MaxInt32) {
+		return math.MaxInt32
+	}
+	if f <= float64(math.MinInt32) {
+		return math.MinInt32
+	}
 	return int(f)
 }
 

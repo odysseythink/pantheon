@@ -3,6 +3,7 @@ package graph
 import (
 	"bytes"
 	"errors"
+	"math"
 	"os"
 	"path/filepath"
 	"testing"
@@ -261,6 +262,15 @@ func TestStoreFormatStampGuard(t *testing.T) {
 		"AppendCheckpoint": func() error { return s.AppendCheckpoint(SessionCheckpoint{ChatID: "c", FoldedAt: "t"}) },
 		"RewriteLedgers":   func() error { return s.RewriteLedgers(LedgerRewrite{Nodes: ptrSlice([]GraphNode{})}) },
 		"UpsertSource":     func() error { return s.UpsertSource(NotesSource{ID: "src_1", FilePath: "/a", ImportedAt: "t"}) },
+		"Merge": func() error {
+			_, e := s.Merge("c9", SessionFindings{}, AuditVerdicts{}, MergeSource{FoldedAt: "f"}, time.Now())
+			return e
+		},
+		"DeleteSourcesPreserve": func() error { _, e := s.DeleteSources([]string{"c1"}, DeleteModePreserveGraph); return e },
+		"DeleteSourcesDelNodes": func() error { _, e := s.DeleteSources([]string{"c1"}, DeleteModeDeleteNodes); return e },
+		"DeleteNode":            func() error { _, e := s.DeleteNode("n1"); return e },
+		"GetGraph":              func() error { _, e := s.GetGraph(); return e },
+		"Snapshot":              func() error { _, e := s.Snapshot(nil); return e },
 	}
 	for name, fn := range checks {
 		err := fn()
@@ -271,6 +281,21 @@ func TestStoreFormatStampGuard(t *testing.T) {
 	afterLedger, _ := os.ReadFile(filepath.Join(dir, "nodes.jsonl"))
 	if !bytes.Equal(beforeLedger, afterLedger) {
 		t.Fatal("ledger changed during rejected writes")
+	}
+	entriesBefore, _ := os.ReadDir(dir)
+	beforeAll := map[string][]byte{}
+	for _, e := range entriesBefore {
+		b, _ := os.ReadFile(filepath.Join(dir, e.Name()))
+		beforeAll[e.Name()] = b
+	}
+	for _, fn := range checks {
+		_ = fn()
+	}
+	for fname, bb := range beforeAll {
+		ab, err := os.ReadFile(filepath.Join(dir, fname))
+		if err != nil || !bytes.Equal(bb, ab) {
+			t.Fatalf("file %s changed after rejected format-v2 ops (err %v)", fname, err)
+		}
 	}
 
 	for _, badStamp := range []string{`"corrupt"`, `corrupt`, `{}`} {
@@ -337,5 +362,28 @@ func TestStoreSourcesPositionsAndRevision(t *testing.T) {
 	r2 := s.Revision()
 	if r1 != st.ModTime().UnixMilli() || r2 != r1 {
 		t.Fatalf("Revision() = %d, %d, want mtime ms %d", r1, r2, st.ModTime().UnixMilli())
+	}
+}
+
+func TestReadFormatVersionClampsHugeValues(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "format.json"), []byte(`{"version":1e30}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := readFormatVersion(dir); got != math.MaxInt32 {
+		t.Fatalf("huge positive version should clamp to math.MaxInt32 (%d), got %d", math.MaxInt32, got)
+	}
+	s := NewStore(dir)
+	if _, err := s.ReadNodes(); !errors.Is(err, ErrUnsupportedFormat) {
+		t.Fatalf("huge version must refuse reads with ErrUnsupportedFormat, got %v", err)
+	}
+	if err := s.AppendNode(sampleNode("nx")); !errors.Is(err, ErrUnsupportedFormat) {
+		t.Fatalf("huge version must refuse writes with ErrUnsupportedFormat, got %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "format.json"), []byte(`{"version":-1e30}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := readFormatVersion(dir); got != math.MinInt32 {
+		t.Fatalf("huge negative version should clamp to math.MinInt32 (%d), got %d", math.MinInt32, got)
 	}
 }
