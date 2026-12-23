@@ -28,8 +28,8 @@ type Callback struct {
 	server      *http.Server
 
 	mu       sync.Mutex
-	claimed  bool        // 已成功收到一次回调（重复回调回 409）
-	lastCode string      // 最近一次成功回调的 code
+	claimed  bool   // 已成功收到一次回调（重复回调回 409）
+	lastCode string // 最近一次成功回调的 code
 	lastQ    url.Values
 }
 

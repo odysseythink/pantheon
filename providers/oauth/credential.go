@@ -14,7 +14,7 @@ const (
 // Credential 是落盘凭据的 wire 形态。JSON tags 必须逐字保持——auth.json
 // 与 pi CLI 共享（type=oauth, access, refresh, expires[, clientId, scopes]）。
 type Credential struct {
-	Type     string   `json:"type"`               // api_key | oauth
+	Type     string   `json:"type"` // api_key | oauth
 	Key      string   `json:"key,omitempty"`
 	Access   string   `json:"access,omitempty"`
 	Refresh  string   `json:"refresh,omitempty"`

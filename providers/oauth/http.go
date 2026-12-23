@@ -63,7 +63,7 @@ func DoRequest(client *http.Client, request *http.Request, endpoint string) ([]b
 		return nil, err
 	}
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		return nil, fmt.Errorf("HTTP request failed. status=%d; url=%s; body=%s", response.StatusCode, endpoint, string(raw))
+		return nil, &HTTPError{Status: response.StatusCode, Body: string(raw)}
 	}
 	return raw, nil
 }
