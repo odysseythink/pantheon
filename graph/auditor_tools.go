@@ -2,11 +2,11 @@ package graph
 
 import (
 	"context"
-	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"sort"
 	"strconv"
 	"strings"
@@ -88,12 +88,12 @@ type findItem struct {
 	Cursor *string   `json:"cursor"`
 }
 
-func newCursorToken() string {
+func newCursorToken() (string, error) {
 	var b [16]byte
-	if _, err := rand.Read(b[:]); err != nil {
-		return hex.EncodeToString([]byte(strconv.FormatInt(int64(len(b)), 10)))[:16]
+	if _, err := io.ReadFull(graphRandReader, b[:]); err != nil {
+		return "", fmt.Errorf("graph: read random bytes for cursor token: %w", err)
 	}
-	return hex.EncodeToString(b[:])
+	return hex.EncodeToString(b[:]), nil
 }
 
 func PrepareAuditorReview(store *Store, resolve SourceResolver, propositions []ExtractedProposition) (*AuditorReview, error) {
@@ -171,7 +171,11 @@ func PrepareAuditorReview(store *Store, resolve SourceResolver, propositions []E
 				key := nextQ.ID + "\x00" + strconv.Itoa(nextQ.Offset) + "\x00" + strings.Join(nextQ.Hints, "\x01")
 				tok, ok := tokens[key]
 				if !ok {
-					tok = newCursorToken()
+					var terr error
+					tok, terr = newCursorToken()
+					if terr != nil {
+						return AuditorCandidateBatch{}, terr
+					}
 					tokens[key] = tok
 				}
 				continuations[tok] = nextQ

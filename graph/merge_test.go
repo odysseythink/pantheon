@@ -1,6 +1,7 @@
 package graph
 
 import (
+	"errors"
 	"reflect"
 	"strings"
 	"testing"
@@ -290,5 +291,29 @@ func TestMergeSimplificationRewritesAtomicallyAndCoverageCheckpoint(t *testing.T
 	ck, _ = s.ReadCheckpoints()
 	if len(ck) != 1 || ck[0].ChatID != "c2" || ck[0].FoldedAt != "f9" {
 		t.Fatalf("checkpoint expected when Coverage=nil: %+v", ck)
+	}
+}
+
+type errRandReader struct{}
+
+func (errRandReader) Read([]byte) (int, error) { return 0, errors.New("injected rand failure") }
+
+func TestMergePropagatesRandFailureWithoutPanicOrCoverage(t *testing.T) {
+	s := NewStore(t.TempDir())
+	orig := graphRandReader
+	graphRandReader = errRandReader{}
+	defer func() { graphRandReader = orig }()
+
+	defer func() {
+		if r := recover(); r != nil {
+			t.Fatalf("Merge must not panic on rand failure, panicked: %v", r)
+		}
+	}()
+	_, err := s.Merge("c1", SessionFindings{Propositions: []ExtractedProposition{{ID: "p1", Name: "P", Statement: "S"}}}, AuditVerdicts{}, MergeSource{FoldedAt: "f1", Coverage: []CoverageEntry{{ChatID: "c1", FP: "fp", Tokens: 1, FoldedAt: "f1"}}}, testNow())
+	if err == nil {
+		t.Fatal("expected Merge to return error when crypto/rand fails")
+	}
+	if cov, _ := s.ReadCoverage(); len(cov) != 0 {
+		t.Fatalf("coverage must not be written after failed merge: %+v", cov)
 	}
 }

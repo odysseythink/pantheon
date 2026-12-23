@@ -3,20 +3,24 @@ package graph
 import (
 	"crypto/rand"
 	"encoding/hex"
+	"fmt"
+	"io"
 	"sort"
 	"time"
 )
 
-func mintID(prefix string, taken map[string]bool) string {
+var graphRandReader io.Reader = rand.Reader
+
+func mintID(prefix string, taken map[string]bool) (string, error) {
 	for {
 		var b [6]byte
-		if _, err := rand.Read(b[:]); err != nil {
-			panic(err)
+		if _, err := io.ReadFull(graphRandReader, b[:]); err != nil {
+			return "", fmt.Errorf("graph: read random bytes for id: %w", err)
 		}
 		id := prefix + hex.EncodeToString(b[:])
 		if !taken[id] {
 			taken[id] = true
-			return id
+			return id, nil
 		}
 	}
 }
@@ -287,7 +291,10 @@ func (s *Store) Merge(sourceID string, findings SessionFindings, verdicts AuditV
 			}
 			mapping[p.ID] = linkTo
 		} else {
-			newID := mintID("n_", existingIDs)
+			newID, err := mintID("n_", existingIDs)
+			if err != nil {
+				return stats, err
+			}
 			line := GraphNode{
 				ID:         newID,
 				Name:       p.Name,
@@ -357,7 +364,10 @@ func (s *Store) Merge(sourceID string, findings SessionFindings, verdicts AuditV
 		}
 		id, ok := idOfKey[key]
 		if !ok {
-			id = mintID("arg_", takenChainIDs)
+			id, err = mintID("arg_", takenChainIDs)
+			if err != nil {
+				return stats, err
+			}
 		}
 		line := GraphChain{
 			ID:         id,

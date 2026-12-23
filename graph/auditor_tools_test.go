@@ -140,3 +140,28 @@ func TestAuditorListToolsAndEmptyGraph(t *testing.T) {
 		t.Fatalf("list_propositions = %q", lp)
 	}
 }
+
+func TestCursorTokenRandFailureReturnsErrors(t *testing.T) {
+	s := NewStore(t.TempDir())
+	for i := 0; i < 6; i++ {
+		_ = s.AppendNode(GraphNode{ID: fmt.Sprintf("n%d", i), Name: "common", Statement: "common", Aliases: []string{}, CreatedAt: "t", Provenance: []ProvenancePoint{{ChatID: "c"}}})
+	}
+	orig := graphRandReader
+	graphRandReader = errRandReader{}
+	defer func() { graphRandReader = orig }()
+
+	_, err := PrepareAuditorReview(s, nil, []ExtractedProposition{{ID: "p1", Name: "common", Statement: "common", Aliases: []string{}}})
+	if err == nil {
+		t.Fatal("PrepareAuditorReview must return error when cursor token mint fails, not return a predictable token")
+	}
+
+	// Tool-time token failure must return error JSON with nil Go error (not a fake cursor).
+	graphRandReader = orig
+	review, err := PrepareAuditorReview(s, nil, []ExtractedProposition{{ID: "p1", Name: "common", Statement: "common", Aliases: []string{}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	graphRandReader = errRandReader{}
+	out := invokeTool(t, review, "find_candidates", `{"propositions":[{"id":"p1","hints":["extra_hint_word"]}]}`)
+	assertToolErrorJSON(t, out)
+}

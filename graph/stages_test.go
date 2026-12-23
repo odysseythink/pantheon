@@ -16,10 +16,11 @@ import (
 )
 
 type scriptState struct {
-	mu       sync.Mutex
-	calls    [][]*schema.Message
-	handlers []func(call int, input []*schema.Message) (*schema.Message, error)
-	before   func()
+	mu        sync.Mutex
+	calls     [][]*schema.Message
+	callTools [][]*schema.ToolInfo
+	handlers  []func(call int, input []*schema.Message) (*schema.Message, error)
+	before    func()
 }
 
 type scriptedModel struct {
@@ -32,18 +33,18 @@ func (m *scriptedModel) WithTools(tools []*schema.ToolInfo) (model.ToolCallingCh
 }
 
 func (m *scriptedModel) Generate(ctx context.Context, input []*schema.Message, opts ...model.Option) (*schema.Message, error) {
-	return m.call(ctx, input)
+	return m.call(ctx, input, opts...)
 }
 
 func (m *scriptedModel) Stream(ctx context.Context, input []*schema.Message, opts ...model.Option) (*schema.StreamReader[*schema.Message], error) {
-	msg, err := m.call(ctx, input)
+	msg, err := m.call(ctx, input, opts...)
 	if err != nil {
 		return nil, err
 	}
 	return schema.StreamReaderFromArray([]*schema.Message{msg}), nil
 }
 
-func (m *scriptedModel) call(ctx context.Context, input []*schema.Message) (*schema.Message, error) {
+func (m *scriptedModel) call(ctx context.Context, input []*schema.Message, opts ...model.Option) (*schema.Message, error) {
 	m.state.mu.Lock()
 	before := m.state.before
 	m.state.mu.Unlock()
@@ -55,6 +56,8 @@ func (m *scriptedModel) call(ctx context.Context, input []*schema.Message) (*sch
 	idx := len(m.state.calls)
 	cp := append([]*schema.Message{}, input...)
 	m.state.calls = append(m.state.calls, cp)
+	toolsOpt := append([]*schema.ToolInfo{}, model.GetCommonOptions(nil, opts...).Tools...)
+	m.state.callTools = append(m.state.callTools, toolsOpt)
 	var h func(int, []*schema.Message) (*schema.Message, error)
 	if idx < len(m.state.handlers) {
 		h = m.state.handlers[idx]
@@ -170,6 +173,22 @@ func TestExtractRetriesOnBadSubmitThenStopsWithoutExtraModelCall(t *testing.T) {
 	}
 	if !hasToolErrorFeedback(secondInput) {
 		t.Fatal("second model call did not receive error tool feedback")
+	}
+
+	st.mu.Lock()
+	var toolsSent []*schema.ToolInfo
+	if len(st.callTools) > 0 {
+		toolsSent = append([]*schema.ToolInfo{}, st.callTools[0]...)
+	}
+	st.mu.Unlock()
+	foundSubmit := false
+	for _, ti := range toolsSent {
+		if ti != nil && ti.Name == "submit_findings" {
+			foundSubmit = true
+		}
+	}
+	if !foundSubmit {
+		t.Fatalf("model did not receive submit_findings tool schema via opts: %+v", toolsSent)
 	}
 }
 
@@ -342,6 +361,24 @@ func TestAuditUsesReadOnlyToolsAndEmptyShortCircuitAndNeverSubmitted(t *testing.
 	}
 	if len(usages) != 1 || usages[0].InputTokens != 11 || usages[0].OutputTokens != 5 || usages[0].CacheReadTokens != 3 || usages[0].ReasoningTokens != 2 {
 		t.Fatalf("usage capture wrong: %+v", usages)
+	}
+
+	st.mu.Lock()
+	var audTools []*schema.ToolInfo
+	if len(st.callTools) > 0 {
+		audTools = st.callTools[0]
+	}
+	st.mu.Unlock()
+	audNames := map[string]bool{}
+	for _, ti := range audTools {
+		if ti != nil {
+			audNames[ti.Name] = true
+		}
+	}
+	for _, want := range []string{"submit_review", "find_candidates", "list_sessions", "list_propositions"} {
+		if !audNames[want] {
+			t.Fatalf("auditor model missing tool %s via model.WithTools opts: %v", want, audNames)
+		}
 	}
 
 	// Empty propositions short-circuit
