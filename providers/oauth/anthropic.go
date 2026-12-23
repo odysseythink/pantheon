@@ -51,7 +51,7 @@ func (f *Flows) ExchangeAnthropicCode(code, state, verifier, redirectURI string,
 		if reauth := classifyTokenError(err); errors.Is(reauth, ErrReauthRequired) {
 			return Credential{}, reauth
 		}
-		return Credential{}, fmt.Errorf("Token exchange request failed. url=%s; redirect_uri=%s; details=%v", tokenURL, redirectURI, err)
+		return Credential{}, fmt.Errorf("Token exchange request failed. url=%s; redirect_uri=%s; details=%w", tokenURL, redirectURI, err)
 	}
 	var tokens map[string]any
 	if err := json.Unmarshal(raw, &tokens); err != nil {
@@ -75,7 +75,7 @@ func (f *Flows) RefreshAnthropicToken(refreshToken string, parent context.Contex
 		if reauth := classifyTokenError(err); errors.Is(reauth, ErrReauthRequired) {
 			return Credential{}, reauth
 		}
-		return Credential{}, fmt.Errorf("Anthropic token refresh request failed. url=%s; details=%v", tokenURL, err)
+		return Credential{}, fmt.Errorf("Anthropic token refresh request failed. url=%s; details=%w", tokenURL, err)
 	}
 	var tokens map[string]any
 	if err := json.Unmarshal(raw, &tokens); err != nil {
