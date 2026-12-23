@@ -81,6 +81,17 @@ func runHelper(mode, protocol string) {
 			}
 		case "crash":
 			os.Exit(7)
+		case "huge":
+			if message.Type == "activate" {
+				send(map[string]any{"type": "activated", "id": message.ID})
+			}
+			if message.Type == "invoke" {
+				big := make([]byte, 120_000)
+				for i := range big {
+					big[i] = 'x'
+				}
+				send(map[string]any{"type": "result", "id": message.ID, "value": string(big)})
+			}
 		case "progress":
 			if message.Type == "activate" {
 				send(map[string]any{"type": "activated", "id": message.ID})
