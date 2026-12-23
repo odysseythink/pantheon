@@ -13,7 +13,10 @@ import (
 // TestOpenAIAuthorizeURLFor：agent_name_hint、ext_agent_host_id（小写
 // deviceID）、nonce、PKCE 参数齐全。
 func TestOpenAIAuthorizeURLFor(t *testing.T) {
-	raw := OpenAIAuthorizeURLFor("http://127.0.0.1:1455/auth/callback", "challenge-x", "state-x", "AABBCCDD-1122-3344-5566-778899AABBCC")
+	raw, err := OpenAIAuthorizeURLFor("http://127.0.0.1:1455/auth/callback", "challenge-x", "state-x", "AABBCCDD-1122-3344-5566-778899AABBCC")
+	if err != nil {
+		t.Fatalf("authorize url: %v", err)
+	}
 	if !strings.HasPrefix(raw, OpenAIAuthorizeEndpoint+"?") {
 		t.Fatalf("url = %s", raw)
 	}
@@ -126,5 +129,36 @@ func TestOpenAICredentialScopeValidation(t *testing.T) {
 	if _, err := flows2.ExchangeOpenAICode("c", "v", "cl", context.Background()); err == nil ||
 		!strings.Contains(err.Error(), "ID token") {
 		t.Fatalf("missing id_token err = %v", err)
+	}
+}
+
+// Review-minor 1/2：exchange 的 401/403 同样归 ErrReauthRequired；
+// HTTPError 文案保留 url=（409 用户文案可见端点）。
+func TestOpenAIExchangeReauthAndURLInError(t *testing.T) {
+	mode := "unauthorized"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/wrongpath") {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":"bad_request"}`))
+			return
+		}
+		if mode == "unauthorized" {
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"error":"invalid_client"}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"access_token":"at","refresh_token":"rt","expires_in":3600,"scope":"openid chatgpt.tokens.use.direct","id_token":"idt"}`))
+	}))
+	defer server.Close()
+	flows := &Flows{OpenAITokenURL: server.URL, HTTP: server.Client()}
+	if _, err := flows.ExchangeOpenAICode("c", "v", "cl", context.Background()); !errors.Is(err, ErrReauthRequired) {
+		t.Fatalf("exchange 401 err = %v, want ErrReauthRequired", err)
+	}
+
+	mode = "ok"
+	flows2 := &Flows{OpenAITokenURL: server.URL + "/wrongpath", HTTP: server.Client()}
+	_, err := flows2.ExchangeOpenAICode("c", "v", "cl", context.Background())
+	if err == nil || !strings.Contains(err.Error(), "url=") || !strings.Contains(err.Error(), "/wrongpath") {
+		t.Fatalf("err = %v, want url= in message", err)
 	}
 }

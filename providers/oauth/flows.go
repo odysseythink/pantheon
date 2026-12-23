@@ -17,11 +17,12 @@ var ErrReauthRequired = errors.New("oauth: re-authorization required")
 // HTTPError 是 token 端点非 2xx 的结构化错误，供 flows 做重授权分类。
 type HTTPError struct {
 	Status int
+	URL    string
 	Body   string
 }
 
 func (e *HTTPError) Error() string {
-	return fmt.Sprintf("HTTP request failed. status=%d; body=%s", e.Status, e.Body)
+	return fmt.Sprintf("HTTP request failed. status=%d; url=%s; body=%s", e.Status, e.URL, e.Body)
 }
 
 // Flows 承载 provider 流程的可替换接缝：token 端点 URL（httptest 用）与

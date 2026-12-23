@@ -4,7 +4,6 @@ package authjson
 
 import (
 	"fmt"
-	"os"
 
 	"golang.org/x/sys/windows"
 )
@@ -51,5 +50,6 @@ func (h *winLockHandle) Unlock() error {
 	if err := windows.CloseHandle(h.handle); err != nil {
 		return err
 	}
-	return os.Remove(h.path)
+	// 不删除锁文件（与 flock 分支同因：unlink 竞态）。
+	return nil
 }

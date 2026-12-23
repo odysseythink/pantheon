@@ -195,3 +195,35 @@ func TestWithToolsImmutable(t *testing.T) {
 var _ model.ToolCallingChatModel = (*Model)(nil)
 
 var _ = strings.TrimSpace
+
+// Review-minor 7：未识别 SSE 事件不发空 chunk；工具调用按模型发射顺序聚合
+// （不按 ID 排序）。
+func TestStreamSkipsEmptyChunksAndKeepsEmissionOrder(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte(
+			`data: {"type":"response.output_item.added","item":{"id":"i2","call_id":"call-2","name":"tool_b"}}` + "\n\n" +
+				`data: {"type":"response.function_call_arguments.done","item_id":"i2","call_id":"call-2","arguments":"{}"}` + "\n\n" +
+				`data: {"type":"response.output_item.added","item":{"id":"i1","call_id":"call-1","name":"tool_a"}}` + "\n\n" +
+				`data: {"type":"response.function_call_arguments.done","item_id":"i1","call_id":"call-1","arguments":"{}"}` + "\n\n" +
+				`data: {"type":"response.output_text.delta","delta":"done"}` + "\n\n" +
+				`data: {"type":"response.output_item.added","item":{"id":"x"}}` + "\n\n" +
+				`data: {"type":"response.completed","response":{"status":"completed"}}` + "\n\n"))
+	}))
+	defer server.Close()
+	leaser := &fakeLeaser{token: "t"}
+	m := newTestModel(t, leaser, server.URL)
+	msg, err := m.Generate(context.Background(), []*schema.Message{userMsgText("hi")})
+	if err != nil {
+		t.Fatalf("generate: %v", err)
+	}
+	if len(msg.ToolCalls) != 2 {
+		t.Fatalf("tool calls = %+v", msg.ToolCalls)
+	}
+	if msg.ToolCalls[0].Function.Name != "tool_b" || msg.ToolCalls[1].Function.Name != "tool_a" {
+		t.Fatalf("emission order not preserved: %+v", msg.ToolCalls)
+	}
+	if msg.Content != "done" {
+		t.Fatalf("content = %q", msg.Content)
+	}
+}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"net/url"
 	"strings"
@@ -26,11 +27,11 @@ const (
 // OpenAIAuthorizeURLFor 构造授权跳转 URL。deviceID 由调用方提供（与 pi CLI
 // 共用 <agentDir>/settings.json 的 deviceId 是存储语义，不进本包）；nonce
 // 在此生成。ext_agent_host_id 上报 urn:uuid:<小写 deviceID>。
-func OpenAIAuthorizeURLFor(redirectURI, challenge, state, deviceID string) string {
+func OpenAIAuthorizeURLFor(redirectURI, challenge, state, deviceID string) (string, error) {
 	nonceRaw := make([]byte, 24)
 	if _, err := rand.Read(nonceRaw); err != nil {
-		// nonce 生成失败不阻断授权 URL 构造（provider 端 nonce 校验宽松）。
-		nonceRaw = []byte("odybox-nonce-fallback")
+		// nonce 不可复用常量（重放面）——系统熵源故障直接让登录失败。
+		return "", fmt.Errorf("generate oauth nonce: %w", err)
 	}
 	params := url.Values{
 		"client_id":             {OpenAIAuthClientID},
@@ -45,7 +46,7 @@ func OpenAIAuthorizeURLFor(redirectURI, challenge, state, deviceID string) strin
 		"code_challenge_method": {"S256"},
 		"nonce":                 {base64.RawURLEncoding.EncodeToString(nonceRaw)},
 	}
-	return OpenAIAuthorizeEndpoint + "?" + params.Encode()
+	return OpenAIAuthorizeEndpoint + "?" + params.Encode(), nil
 }
 
 // ExchangeOpenAICode 交换授权码。回调 redirect_uri 固定 1455 端口（openai
@@ -60,6 +61,9 @@ func (f *Flows) ExchangeOpenAICode(code, verifier, clientID string, parent conte
 		"resource":      {OpenAIResource},
 	}, parent)
 	if err != nil {
+		if reauth := classifyTokenError(err); errors.Is(reauth, ErrReauthRequired) {
+			return Credential{}, reauth
+		}
 		return Credential{}, err
 	}
 	if err := grantError(tokens); err != nil {

@@ -32,5 +32,7 @@ func (h *flockHandle) Unlock() error {
 	if err := syscall.Flock(int(h.file.Fd()), syscall.LOCK_UN); err != nil {
 		return err
 	}
-	return os.Remove(h.file.Name())
+	// 不 unlink：解锁后删文件有 A/C 建、B 锁旧 inode 的经典竞态。锁文件
+	// 留存（0o600 空文件），单写者期无影响，多写者期也不依赖删除。
+	return nil
 }

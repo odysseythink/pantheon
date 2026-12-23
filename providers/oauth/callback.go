@@ -101,7 +101,8 @@ func (cb *Callback) handle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	query := r.URL.Query()
-	if got := query.Get("state"); got != "" && got != cb.state {
+	// 严格 state 校验：缺失与不匹配同等拒绝（PKCE 兜底不作为省略校验的理由）。
+	if query.Get("state") != cb.state {
 		WriteCallbackPage(w, http.StatusBadRequest, "State mismatch.")
 		return
 	}

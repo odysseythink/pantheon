@@ -4,7 +4,6 @@ import (
 	"context"
 	"io"
 	"net/http"
-	"sort"
 
 	"github.com/odysseythink/pantheon/harness/components/model"
 	"github.com/odysseythink/pantheon/harness/schema"
@@ -65,6 +64,7 @@ func (m *Model) Generate(ctx context.Context, input []*schema.Message, opts ...m
 	defer stream.Close()
 	aggregated := &schema.Message{Role: schema.Assistant}
 	var toolArgs = map[string]*schema.ToolCall{} // itemID → call
+	var order []string                           // 模型发射顺序（不按 ID 排序）
 	for {
 		chunk, err := stream.Recv()
 		if err != nil {
@@ -80,6 +80,7 @@ func (m *Model) Generate(ctx context.Context, input []*schema.Message, opts ...m
 			if !ok {
 				cp := call
 				toolArgs[call.ID] = &cp
+				order = append(order, call.ID)
 				continue
 			}
 			if call.Function.Arguments != "" {
@@ -90,12 +91,7 @@ func (m *Model) Generate(ctx context.Context, input []*schema.Message, opts ...m
 			}
 		}
 	}
-	ids := make([]string, 0, len(toolArgs))
-	for id := range toolArgs {
-		ids = append(ids, id)
-	}
-	sort.Strings(ids)
-	for _, id := range ids {
+	for _, id := range order {
 		aggregated.ToolCalls = append(aggregated.ToolCalls, *toolArgs[id])
 	}
 	return aggregated, nil

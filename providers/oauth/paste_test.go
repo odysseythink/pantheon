@@ -173,7 +173,7 @@ func TestCallbackErrorParam(t *testing.T) {
 	}
 	defer func() { _ = cb.Close() }()
 
-	res := httptest.NewRequest("GET", cb.RedirectURI()+"?error=access_denied&error_description=nope", nil)
+	res := httptest.NewRequest("GET", cb.RedirectURI()+"?error=access_denied&error_description=nope&state=s", nil)
 	rec := httptest.NewRecorder()
 	cb.handle(rec, res)
 	select {
@@ -204,5 +204,26 @@ func TestCredentialFromToken(t *testing.T) {
 	want := time.Now().Add(time.Hour - 5*time.Minute).UnixMilli()
 	if diff := cred.Expires - want; diff < -2000 || diff > 2000 {
 		t.Fatalf("expires %d not ~%d (margin not deducted)", cred.Expires, want)
+	}
+}
+
+// Review-minor 5：缺 state 参数的回调一律拒绝（严格 state 校验，PKCE 兜底
+// 不作为省略校验的理由）。
+func TestCallbackMissingStateRejected(t *testing.T) {
+	cb, err := NewCallback("anthropic", "st9", "127.0.0.1", 0, "/callback", "localhost", context.Background())
+	if err != nil {
+		t.Fatalf("NewCallback: %v", err)
+	}
+	defer func() { _ = cb.Close() }()
+	res := httptest.NewRequest("GET", cb.RedirectURI()+"?code=x", nil)
+	rec := httptest.NewRecorder()
+	cb.handle(rec, res)
+	if rec.Code != 400 {
+		t.Fatalf("missing state status = %d, want 400", rec.Code)
+	}
+	select {
+	case r := <-cb.Results():
+		t.Fatalf("missing state delivered %+v", r)
+	default:
 	}
 }
