@@ -41,8 +41,8 @@ func ToolDeclarations(m *Manifest) []ToolDeclaration {
 	var out []ToolDeclaration
 	for _, item := range m.List("tools") {
 		obj, ok := item.(map[string]any)
-		if !ok || stringOf(obj["panel"]) != "" {
-			continue
+		if !ok || stringOf(obj["name"]) == "" || stringOf(obj["panel"]) != "" {
+			continue // 无 name 宽松跳过（对齐源码 pluginAgentToolDefinition）
 		}
 		out = append(out, ToolDeclaration{
 			Name:           stringOf(obj["name"]),

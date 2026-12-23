@@ -4,6 +4,7 @@ import (
 	"context"
 	"strings"
 	"testing"
+	"time"
 )
 
 func manifestWithTools(t *testing.T) *Manifest {
@@ -142,3 +143,36 @@ func TestAgentToolNilHostErrors(t *testing.T) {
 
 // helper "huge" 模式：见 host_test.go runHelper 的 "huge" 分支（大 result 走
 // 截断路径）。
+
+// Deferred-minor 1：timeoutSeconds 生效（短超时按声明而非 60s 默认）。
+func TestAgentToolTimeoutFromDeclaration(t *testing.T) {
+	host := newTestHost(t, "hang", nil)
+	_ = host.Activate(testDescriptor(), HostActivationTimeout)
+	decl := ToolDeclaration{Name: "deal", Description: "d", TimeoutSeconds: 1}
+	tool, err := NewAgentTool(AgentToolConfig{Host: host, Descriptor: testDescriptor(), PluginID: "acme/flash", Tool: decl})
+	if err != nil {
+		t.Fatalf("NewAgentTool: %v", err)
+	}
+	start := time.Now()
+	_, err = tool.InvokableRun(context.Background(), "")
+	if err == nil || !strings.Contains(err.Error(), "timed out after 1 seconds") {
+		t.Fatalf("err = %v, want 1s timeout", err)
+	}
+	if elapsed := time.Since(start); elapsed > 5*time.Second {
+		t.Fatalf("timeout did not honor declaration: %v", elapsed)
+	}
+}
+
+// Deferred-minor 2：无 name 的工具条目在收集期宽松跳过（对齐源码
+// pluginAgentToolDefinition 的 name=="" 分支），不延迟到 NewAgentTool 报错。
+func TestToolDeclarationsSkipsNameless(t *testing.T) {
+	raw := `{"id":"acme/flash","contributes":{"tools":[{"description":"no name"},{"name":"real"}]}}`
+	m, ok := ParseManifest([]byte(raw))
+	if !ok {
+		t.Fatal("parse")
+	}
+	decls := ToolDeclarations(m)
+	if len(decls) != 1 || decls[0].Name != "real" {
+		t.Fatalf("decls = %+v", decls)
+	}
+}

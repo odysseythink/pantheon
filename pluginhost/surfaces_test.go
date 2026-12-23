@@ -133,3 +133,12 @@ func TestBridgeSubmitAndHostCallRoundTrip(t *testing.T) {
 		t.Fatal("host.call without method must error")
 	}
 }
+
+// Deferred-minor 6：无 HostAPI 的桥必须报错而不是 panic。
+func TestBridgeNilAPIErrors(t *testing.T) {
+	b := NewBridge(nil)
+	_, err := b.Serve(context.Background(), "acme/flash", BridgeRequest{ID: 1, Method: "context.get"})
+	if err == nil {
+		t.Fatal("nil HostAPI must error")
+	}
+}

@@ -13,16 +13,6 @@ import (
 	"sync"
 )
 
-// savedToolApproval 一条已保存的许可（对齐 SavedToolApproval；保留装载时的
-// 未知键，写出时原样带回）。
-type savedToolApproval map[string]any
-
-// toolApprovalsScope 许可范围（对齐 ToolApprovalScope）。
-type toolApprovalsScope struct {
-	Key   string `json:"key"`
-	Label string `json:"label"`
-}
-
 var toolApprovalKeyPattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._:/ -]{0,199}$`)
 
 // validToolApprovalScope 对齐 Node validScope。
@@ -266,6 +256,3 @@ func (a *ToolApprovals) write() error {
 	}
 	return nil
 }
-
-var _ = savedToolApproval(nil)
-var _ = toolApprovalsScope{}

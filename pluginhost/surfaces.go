@@ -117,6 +117,9 @@ func NewBridge(api HostAPI) *Bridge {
 // Serve 执行一帧请求。安全不变量：白名单外方法拒绝；payload 超限拒绝；
 // pluginID 一律取参数（传输层必须来自已认证的 webview 会话），不取 params。
 func (b *Bridge) Serve(ctx context.Context, pluginID string, req BridgeRequest) (any, error) {
+	if b.api == nil {
+		return nil, errors.New("pluginhost: bridge has no host api")
+	}
 	if !bridgeMethods[req.Method] {
 		return nil, fmt.Errorf("pluginhost: bridge method %q is not allowed", req.Method)
 	}

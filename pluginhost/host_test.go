@@ -7,10 +7,10 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -134,6 +134,10 @@ func runHelper(mode, protocol string) {
 // newTestHost 起一个 shim 包住的假宿主（nodePath=sh 脚本，entry 任意）。
 func newTestHost(t *testing.T, mode string, mutate func(*HostConfig)) *Host {
 	t.Helper()
+	if runtime.GOOS == "windows" {
+		// Deferred-minor 3：re-exec shim 是 /bin/sh 脚本，Windows 无 sh。
+		t.Skip("re-exec shim requires a POSIX shell")
+	}
 	if os.Getenv("PLUGINHOST_TEST_BINARY") == "" {
 		t.Skip("re-exec helper unavailable (PLUGINHOST_TEST_BINARY unset)")
 	}
@@ -249,6 +253,9 @@ func TestHostExitedPropagates(t *testing.T) {
 }
 
 func TestHostProtocolMismatch(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("re-exec shim requires a POSIX shell")
+	}
 	if os.Getenv("PLUGINHOST_TEST_BINARY") == "" {
 		t.Skip("re-exec helper unavailable")
 	}
@@ -312,7 +319,6 @@ func TestHostReverseNilHandlerErrors(t *testing.T) {
 	if err == nil || err.Error() != "Browser access is unavailable here" {
 		t.Fatalf("err = %v", err)
 	}
-	_ = errors.New // keep import used
 }
 
 func TestHostStopIsIdempotent(t *testing.T) {
