@@ -90,6 +90,29 @@ func TestGrantsUpgradeMergesInstalled(t *testing.T) {
 	}
 }
 
+// Review-fix（终审 Important 1）：瞬时读错误（EIO/权限抖动）不得把健康
+// 文件的既有授权读成空态再落盘覆盖——写操作报错中止、内存态保留；文件
+// 缺失或 JSON 损坏仍读作空（Node 语义，见 TestGrantsCorruptFileKeepsState）。
+func TestGrantsTransientReadErrorKeepsGrants(t *testing.T) {
+	file := grantsPath(t)
+	g := NewGrants(file, false)
+	if err := g.Consent("acme/flash", []string{"native"}); err != nil {
+		t.Fatalf("consent: %v", err)
+	}
+	if err := os.Chmod(file, 0o000); err != nil {
+		t.Skipf("chmod unavailable: %v", err)
+	}
+	if err := g.Consent("other/plugin", []string{"native"}); err == nil {
+		t.Fatal("transient read error must abort the write")
+	}
+	if err := os.Chmod(file, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := g.Snapshot("acme/flash"); !ok {
+		t.Fatal("existing grant must survive a transient read error")
+	}
+}
+
 func TestGrantsCorruptFileKeepsState(t *testing.T) {
 	file := grantsPath(t)
 	if err := os.MkdirAll(filepath.Dir(file), 0o755); err != nil {

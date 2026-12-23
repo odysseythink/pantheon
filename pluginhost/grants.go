@@ -181,8 +181,20 @@ func (g *Grants) Upgrade(installed map[string][]string) error {
 }
 
 // loadLocked 在锁内重读磁盘（见 §9-B 新鲜度语义的同一惯例：不跨调用缓存）。
+// 读失败分三档：文件缺失或 JSON 损坏读作空（Node 语义）；其他读错误（EIO、
+// 权限抖动等瞬时故障）保留内存态并上抛——调用方据此中止写操作，绝不把
+// 健康文件的既有授权读成空态再落盘覆盖（终审 Important 1）。
 func (g *Grants) loadLocked() error {
 	text, err := os.ReadFile(g.file)
+	if err != nil && !os.IsNotExist(err) {
+		if g.data.Plugins == nil {
+			g.data.Plugins = map[string]*PluginGrant{}
+		}
+		if g.data.Schema == 0 {
+			g.data.Schema = grantsSchemaVersion
+		}
+		return err
+	}
 	value := grantsFile{}
 	if err == nil {
 		if jsonErr := json.Unmarshal(text, &value); jsonErr != nil {
