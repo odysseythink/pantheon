@@ -400,3 +400,40 @@ func TestAuditUsesReadOnlyToolsAndEmptyShortCircuitAndNeverSubmitted(t *testing.
 		t.Fatal(err)
 	}
 }
+
+func TestSubmitAcceptedBeforeSameTurnToolErrorStillReturned(t *testing.T) {
+	for _, order := range []string{"submit-first", "unknown-first"} {
+		t.Run(order, func(t *testing.T) {
+			s := NewStore(t.TempDir())
+			st := &scriptState{handlers: []func(int, []*schema.Message) (*schema.Message, error){
+				func(int, []*schema.Message) (*schema.Message, error) {
+					m := tcMsg("v_ok", "submit_findings", `{"propositions":[{"id":"p1","name":"Kept","statement":"Accepted despite sibling tool error","messageId":"m1"}],"chains":[]}`)
+					bad := schema.ToolCall{
+						ID:       "v_bad",
+						Type:     "function",
+						Function: schema.FunctionCall{Name: "hallucinated_missing_tool", Arguments: `{}`},
+					}
+					if order == "submit-first" {
+						m.ToolCalls = append(m.ToolCalls, bad)
+					} else {
+						m.ToolCalls = append([]schema.ToolCall{bad}, m.ToolCalls...)
+					}
+					return m, nil
+				},
+			}}
+			p := newTestPipeline(t, s, func(cfg *PipelineConfig) {
+				cfg.Models = StageModels{Extractor: &scriptedModel{state: st}}
+			})
+			out, err := p.Extract(context.Background(), ExtractRequest{SourceID: "c1", ViewText: "view text", BatchMessageIDs: map[string]bool{"m1": true}})
+			if err != nil {
+				t.Fatalf("expected accepted submit to survive sibling tool error, got err %v", err)
+			}
+			if len(out.Propositions) != 1 || out.Propositions[0].Statement != "Accepted despite sibling tool error" {
+				t.Fatalf("wrong accepted findings: %+v", out.Propositions)
+			}
+			if cc := callCount(st); cc != 1 {
+				t.Fatalf("callCount = %d, want 1", cc)
+			}
+		})
+	}
+}

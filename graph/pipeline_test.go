@@ -447,3 +447,22 @@ func TestImportNotesChunksProvenanceUsageAndPartialError(t *testing.T) {
 func reflectDeepEqualPoint(pts []ProvenancePoint, want ProvenancePoint) bool {
 	return len(pts) == 1 && pts[0] == want
 }
+
+func TestImportNotesNotBlockedByChatOnlySourceExists(t *testing.T) {
+	s := NewStore(t.TempDir())
+	extSt := &scriptState{handlers: []func(int, []*schema.Message) (*schema.Message, error){
+		func(int, []*schema.Message) (*schema.Message, error) {
+			return tcMsg("n", "submit_findings", `{"propositions":[{"id":"p1","name":"NoteNode","statement":"Notes statement survives chat-only liveness","aliases":[]}],"chains":[]}`), nil
+		},
+	}}
+	audSt := &scriptState{handlers: fixedToolHandlers(5, "submit_review", `{"links":[]}`)}
+	p := newTestPipeline(t, s, func(cfg *PipelineConfig) {
+		// Natural caller wiring: SourceExists checks chat records only and returns false for src_ ids.
+		cfg.SourceExists = func(id string) bool { return !strings.HasPrefix(id, "src_") }
+		cfg.Models = StageModels{Extractor: &scriptedModel{state: extSt}, Auditor: &scriptedModel{state: audSt}}
+	})
+	stats, err := p.ImportNotes(context.Background(), NotesInput{FilePath: "/tmp/notes_chat_exists.md", Text: "note body text"})
+	if err != nil || stats.Nodes != 1 {
+		t.Fatalf("ImportNotes must not invoke chat-only SourceExists on src_ id: stats=%+v err=%v", stats, err)
+	}
+}
